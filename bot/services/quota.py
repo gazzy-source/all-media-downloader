@@ -50,6 +50,7 @@ from bot.config import (
     DOWNLOAD_PACKS,
     FREE_DOWNLOADS,
     CHAT_DAILY_DOWNLOADS,
+    FREE_CHATS_PER_USER,
     PAID_RATE_MULT,
     PAYWALL_ENABLED,
     RATE_LIMIT_PER_HOUR,
@@ -60,6 +61,7 @@ logger = logging.getLogger(__name__)
 ENABLED = PAYWALL_ENABLED
 FREE = FREE_DOWNLOADS
 CHAT_DAILY = CHAT_DAILY_DOWNLOADS
+FREE_CHATS = FREE_CHATS_PER_USER
 PACKS: tuple[tuple[int, int], ...] = DOWNLOAD_PACKS  # (downloads, stars)
 
 _PATH: Path = DATA_DIR / "quota.sqlite3"
@@ -86,6 +88,11 @@ CREATE TABLE IF NOT EXISTS chat_daily (
     day TEXT NOT NULL,
     n INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_owner (
+    id INTEGER PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    ts REAL NOT NULL
+);
 """
 
 
@@ -102,6 +109,7 @@ class _Ledger:
         self.charges: dict[str, dict[str, Any]] = {}  # charge_id -> row
         self.bought: dict[int, int] = {}  # account -> downloads of live charges
         self.daily: dict[int, tuple[str, int]] = {}  # chat account -> (UTC day, count)
+        self.owner: dict[int, tuple[int, float]] = {}  # chat -> (who added the bot, when)
 
 
 _lock = threading.Lock()  # guards _ledger
@@ -132,6 +140,8 @@ def _load() -> _Ledger:
                     led.approved.add(r["id"])
             for r in con.execute("SELECT id, day, n FROM chat_daily"):
                 led.daily[r["id"]] = (r["day"], r["n"])
+            for r in con.execute("SELECT id, owner, ts FROM chat_owner"):
+                led.owner[r["id"]] = (r["owner"], r["ts"])
             for r in con.execute("SELECT * FROM charges"):
                 led.charges[r["charge_id"]] = dict(r)
                 if not r["refunded"]:
@@ -171,6 +181,22 @@ def _today() -> str:
     return time.strftime("%Y-%m-%d", time.gmtime())
 
 
+def _chat_covered(led: _Ledger, chat: int) -> bool:
+    """
+    A chat is free if whoever added the bot has at most FREE_CHATS of them
+    (their earliest ones), or is the owner. Chats with no known adder (added
+    before this existed) are free.
+    """
+    row = led.owner.get(chat)
+    if row is None:
+        return True
+    owner, ts = row
+    if owner in ADMIN_IDS or owner in led.approved:
+        return True
+    earlier = sum(1 for o, t in led.owner.values() if o == owner and t < ts)
+    return earlier < FREE_CHATS
+
+
 def _today_count(led: _Ledger, account: int) -> int:
     day, n = led.daily.get(account, ("", 0))
     return n if day == _today() else 0
@@ -196,6 +222,7 @@ def status(account: int) -> dict[str, Any]:
         "chat": is_chat(account),
         "today": _today_count(led, account),
         "daily": CHAT_DAILY,
+        "covered": not is_chat(account) or _chat_covered(led, account),
     }
 
 
@@ -221,7 +248,8 @@ def can_download(account: int, active: int = 0) -> bool:
     if account in led.approved:
         return True
     if is_chat(account):
-        return _today_count(led, account) + active < CHAT_DAILY
+        return (_chat_covered(led, account)
+                and _today_count(led, account) + active < CHAT_DAILY)
     return FREE + led.bought.get(account, 0) - led.used.get(account, 0) - active > 0
 
 
@@ -288,6 +316,12 @@ def flush() -> None:
     _WRITER.submit(lambda: None).result(timeout=30)
 
 
+# The writes below commit to disk first, WITHOUT holding _lock (every check on
+# the event loop takes it; an fsync under it froze the bot), then update the
+# in-memory copy under _lock. Handlers call them through asyncio.to_thread.
+_write_lock = threading.Lock()  # one of these writers at a time
+
+
 def add_pack(account: int, payer: int, *, charge_id: str, stars: int,
              downloads: int) -> dict[str, Any]:
     """
@@ -296,17 +330,20 @@ def add_pack(account: int, payer: int, *, charge_id: str, stars: int,
     """
     row = {"charge_id": charge_id, "account_id": account, "payer_id": payer,
            "stars": stars, "downloads": downloads, "ts": time.time(), "refunded": 0}
-    with _lock:
+    with _write_lock:
         try:
-            led = _load()
-            if charge_id not in led.charges:
+            with _lock:
+                known = charge_id in _load().charges
+            if not known:
                 with closing(_connect()) as con, con:
                     con.execute(
                         "INSERT OR IGNORE INTO charges(charge_id, account_id, payer_id, stars,"
                         " downloads, ts) VALUES(?,?,?,?,?,?)",
                         (charge_id, account, payer, stars, downloads, row["ts"]))
-                led.charges[charge_id] = row
-                led.bought[account] = led.bought.get(account, 0) + downloads
+                with _lock:
+                    led = _load()
+                    led.charges[charge_id] = row
+                    led.bought[account] = led.bought.get(account, 0) + downloads
         except sqlite3.Error as e:
             raise NotSaved(charge_id) from e
     return status(account)
@@ -317,25 +354,30 @@ def last_charge(payer: int) -> dict[str, Any] | None:
     led = _ledger_or_none()
     if led is None:
         return None
-    live = [c for c in led.charges.values() if c["payer_id"] == payer and not c["refunded"]]
-    return dict(max(live, key=lambda c: c["ts"])) if live else None
+    with _lock:
+        live = [dict(c) for c in led.charges.values()
+                if c["payer_id"] == payer and not c["refunded"]]
+    return max(live, key=lambda c: c["ts"]) if live else None
 
 
 def mark_refunded(charge_id: str) -> None:
-    with _lock:
-        led = _load()
-        c = led.charges.get(charge_id)
-        if c is None or c["refunded"]:
-            return
+    with _write_lock:
+        with _lock:
+            c = _load().charges.get(charge_id)
+            if c is None or c["refunded"]:
+                return
         with closing(_connect()) as con, con:
             con.execute("UPDATE charges SET refunded = 1 WHERE charge_id = ?", (charge_id,))
-        c["refunded"] = 1
-        led.bought[c["account_id"]] = led.bought.get(c["account_id"], 0) - c["downloads"]
+        with _lock:
+            led = _load()
+            c["refunded"] = 1
+            led.bought[c["account_id"]] = led.bought.get(c["account_id"], 0) - c["downloads"]
 
 
 def set_approved(account: int, approved: bool, by: int | None = None) -> None:
-    with _lock:
-        led = _load()
+    with _write_lock:
+        with _lock:
+            _load()  # the ledger must be readable before it changes
         with closing(_connect()) as con, con:
             con.execute(
                 "INSERT INTO accounts(id, approved, approved_by, approved_at, updated)"
@@ -344,7 +386,35 @@ def set_approved(account: int, approved: bool, by: int | None = None) -> None:
                 " approved_at = excluded.approved_at, updated = excluded.updated",
                 (account, 1 if approved else 0, by, time.time() if approved else None,
                  time.time()))
-        (led.approved.add if approved else led.approved.discard)(account)
+        with _lock:
+            led = _load()
+            (led.approved.add if approved else led.approved.discard)(account)
+
+
+def chat_added(chat: int, owner: int) -> None:
+    """The bot was added to `chat` by `owner` (first adder wins until it leaves)."""
+    with _write_lock:
+        with _lock:
+            if chat in _load().owner:
+                return
+        ts = time.time()
+        with closing(_connect()) as con, con:
+            con.execute("INSERT OR IGNORE INTO chat_owner(id, owner, ts) VALUES(?,?,?)",
+                        (chat, owner, ts))
+        with _lock:
+            _load().owner.setdefault(chat, (owner, ts))
+
+
+def chat_removed(chat: int) -> None:
+    """The bot left or was removed: the adder's free slot is free again."""
+    with _write_lock:
+        with _lock:
+            if chat not in _load().owner:
+                return
+        with closing(_connect()) as con, con:
+            con.execute("DELETE FROM chat_owner WHERE id = ?", (chat,))
+        with _lock:
+            _load().owner.pop(chat, None)
 
 
 def approved_accounts() -> list[int]:
@@ -354,8 +424,9 @@ def approved_accounts() -> list[int]:
 
 def _reset_for_tests(path: Path, *, enabled: bool = True, free: int = 100,
                      packs: tuple[tuple[int, int], ...] = ((100, 100), (10000, 10000))) -> None:
-    global _PATH, ENABLED, FREE, PACKS, _ledger, _load_failed_at
+    global _PATH, ENABLED, FREE, PACKS, _ledger, _load_failed_at, FREE_CHATS
     flush()
     with _lock:
         _PATH, ENABLED, FREE, PACKS, _ledger = path, enabled, free, packs, None
+        FREE_CHATS = 3
         _load_failed_at = float("-inf")

@@ -58,7 +58,7 @@ from bot.config import (
 )
 from bot.handlers import download as download_handlers
 from bot.services import activity, inline_cache, jobs, quota, yt_search
-from bot.services.dl_queue import download_queue
+from bot.services.dl_queue import QueueFull, download_queue
 from bot.services.upload_gate import UploadCancelled
 from bot.services.downloader import PRIVATE_URL_ERROR, download_manager
 from bot.services.history import record_download
@@ -735,6 +735,10 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             if job.cancelled:
                 return  # withdrawn from the queue; the card already says so
             raise
+        except QueueFull as e:
+            emit_terminal(telemetry_id, "failure", **{"class": "other"})
+            await finish(f"⏳ {_esc(str(e))}")
+            return
         if job.cancelled:
             return  # the card already says "Cancelled"
         if not result.success or not result.primary:

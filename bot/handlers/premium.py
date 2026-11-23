@@ -19,6 +19,7 @@ Telegram requires bots selling digital goods to answer /paysupport.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -95,6 +96,10 @@ def refusal(account: int, *, user_id: int | None, private: bool,
     """What to say when an account is out of downloads, and the way on."""
     if quota.is_chat(account):
         # Channels and anonymous admins: free, capped per day; nothing to buy.
+        if not quota.status(account)["covered"]:
+            return (f"🚫 The person who added me here already has {_n(quota.FREE_CHATS)} "
+                    "free chats with me. Remove me from one of them, or ask the bot "
+                    "owner to approve this one.", None)
         return (f"⏳ This chat has used today's {_n(quota.CHAT_DAILY)} free downloads. "
                 "More from 00:00 UTC.", None)
     if private and user_id == account:
@@ -187,6 +192,28 @@ async def handle_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE)
         logger.warning("pre-checkout answer failed: %s", e)
 
 
+_IN = ("member", "administrator", "creator")
+_OUT = ("left", "kicked", "banned")
+
+
+async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Who added the bot to a channel or group (each person gets FREE_CHATS free ones)."""
+    cm = update.my_chat_member
+    if not cm or cm.chat.type == "private":
+        return
+    old = getattr(cm.old_chat_member, "status", None)
+    new = getattr(cm.new_chat_member, "status", None)
+    try:
+        if new in _IN and old not in _IN and cm.from_user:
+            await asyncio.to_thread(quota.chat_added, cm.chat.id, cm.from_user.id)
+            logger.info("added to chat %s by %s", cm.chat.id, cm.from_user.id)
+        elif new in _OUT and old not in _OUT:
+            await asyncio.to_thread(quota.chat_removed, cm.chat.id)
+            logger.info("removed from chat %s", cm.chat.id)
+    except Exception:  # noqa: BLE001 — bookkeeping only
+        logger.exception("could not record a membership change for %s", cm.chat.id)
+
+
 async def _tell_admins(context, text: str) -> None:
     for admin in ADMIN_IDS:
         try:
@@ -210,8 +237,9 @@ async def handle_successful_payment(update: Update, context: ContextTypes.DEFAUL
         return
     account, _, downloads, _ = parsed
     try:
-        st = quota.add_pack(account, user.id, charge_id=charge, stars=sp.total_amount,
-                            downloads=downloads)
+        st = await asyncio.to_thread(
+            quota.add_pack, account, user.id, charge_id=charge, stars=sp.total_amount,
+            downloads=downloads)
     except quota.NotSaved:
         # The charge id is the refund trail: it must reach the log and the owner.
         logger.error("PACK NOT SAVED for %s (payer %s): charge %s, %s Stars, %s downloads",
@@ -331,7 +359,7 @@ async def cmd_refund(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await msg.reply_text(f"Refund failed: {e}")
         return
     try:
-        quota.mark_refunded(charge["charge_id"])
+        await asyncio.to_thread(quota.mark_refunded, charge["charge_id"])
     except Exception:  # noqa: BLE001 — the Stars are already back with the payer
         # Unrecorded, the pack would stay live and a retry fails at Telegram
         # ("already refunded"): say exactly what to fix.
@@ -357,7 +385,7 @@ async def handle_refunded_payment(update: Update, context: ContextTypes.DEFAULT_
         return
     charge = rp.telegram_payment_charge_id
     try:
-        quota.mark_refunded(charge)
+        await asyncio.to_thread(quota.mark_refunded, charge)
     except Exception:  # noqa: BLE001
         logger.exception("could not record the refund of %s", charge)
         await _tell_admins(context, f"⚠️ Refund of <code>{_html(charge)}</code> could not be "
@@ -405,7 +433,7 @@ async def cmd_approvefree(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             usage += f"\n\nApproved: {listing}"
         await msg.reply_text(usage, parse_mode=ParseMode.HTML)
         return
-    quota.set_approved(target, True, by=user.id)
+    await asyncio.to_thread(quota.set_approved, target, True, user.id)
     logger.info("admin %s approved %s as free", user.id, target)
     await msg.reply_text(f"♾ <code>{target}</code> is approved: unlimited downloads, never "
                          "counted, no daily cap. Undo with /revokefree.",
@@ -422,7 +450,7 @@ async def cmd_revokefree(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text("Usage: <code>/revokefree &lt;user or channel id&gt;</code> "
                              "(or reply to their message).", parse_mode=ParseMode.HTML)
         return
-    quota.set_approved(target, False, by=user.id)
+    await asyncio.to_thread(quota.set_approved, target, False, user.id)
     st = quota.status(target)
     logger.info("admin %s revoked free access of %s", user.id, target)
     left = (f"{_n(max(0, quota.CHAT_DAILY - st['today']))} of {_n(quota.CHAT_DAILY)} "

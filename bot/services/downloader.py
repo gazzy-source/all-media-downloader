@@ -50,7 +50,7 @@ from bot.config import (
 from bot.utils.ffmpeg import ffmpeg_location_dir
 from bot.utils.safe_fetch import UnresolvableURLError, UnsafeURLError, check_public_url
 from bot.utils import redact
-from bot.utils.deadline import DeadlineExceeded, deadline
+from bot.utils.deadline import DeadlineExceeded, deadline, public_only
 from bot.utils.warp import rotate_warp_ip
 from bot.services.yt_telemetry import classify_failure, emit
 from bot.utils.helpers import (
@@ -253,6 +253,20 @@ def _finish_cover(state: dict, work_dir: Path) -> Path | None:
         if cover is not None and cover.is_file():
             return cover
     return _telegram_cover(work_dir)
+
+
+def _local_services() -> frozenset:
+    """Host-local endpoints a download thread may reach: the proxy, the PO-token provider."""
+    out = set()
+    for url in (PROXY, POT_PROVIDER_URL or "http://127.0.0.1:4416"):
+        if not url:
+            continue
+        p = urlparse(url if "://" in url else f"http://{url}")
+        if p.hostname and p.port:
+            out.add((p.hostname, p.port))
+            if p.hostname == "localhost":  # connect() sees the address, not the name
+                out |= {("127.0.0.1", p.port), ("::1", p.port)}
+    return frozenset(out)
 
 
 def _drop_partials(opts: dict[str, Any]) -> None:
@@ -1878,7 +1892,7 @@ class DownloadManager:
             try:
                 # The handler stops waiting at EXTRACT_TIMEOUT; this stops the
                 # THREAD soon after, so a dripping server can't keep a worker.
-                with deadline(limit or EXTRACT_TIMEOUT + 10):
+                with deadline(limit or EXTRACT_TIMEOUT + 10), public_only(_local_services()):
                     return _extract_info_sync(u, job_id=job_id) if job_id else _extract_info_sync(u)
             finally:
                 with _META_INFLIGHT_LOCK:
@@ -2068,7 +2082,7 @@ class DownloadManager:
         limit = DOWNLOAD_MAX_SECONDS + 60
         started = time.monotonic()
         try:
-            with deadline(limit, cancel=cancel):
+            with deadline(limit, cancel=cancel), public_only(_local_services()):
                 sync_kw = kw if kw.get("job_id") else {
                     key: value for key, value in kw.items() if key != "job_id"
                 }
@@ -2768,11 +2782,14 @@ class DownloadManager:
                         warp_rotated = True
                         continue  # same strategy, same format, new exit IP
 
-                    # One format fallback for quality/403 before next strategy
+                    # One format fallback for quality/403 before next strategy.
+                    # Not for MP3 audio: _audio_download_options replaces the
+                    # format with bestaudio/best on every attempt, so "b/best"
+                    # re-ran the identical failing extraction (2.6-6.5 s).
                     if (format_issue or stream_fail) and fi == 0 and primary not in (
                         "b/best",
                         FORMAT_FALLBACK,
-                    ):
+                    ) and opts.get("_audio_policy") != "mp3":
                         formats_to_try.append("b/best")
                         logger.warning(
                             "Format fallback (si=%s): %s",
@@ -2878,11 +2895,10 @@ class DownloadManager:
                 except Exception:
                     pass
 
-            # Reuse media_detect HTML cache when available
-            from bot.services.media_detect import _fetch_html_cached
-
-            html = _fetch_html_cached(url) if url else ""
-            candidates = self._discover_image_urls(url, html=html or None)
+            # Lazily: a direct image link needs no page at all. Fetching the
+            # page up front downloaded a .jpg twice (once read as "HTML"), and
+            # a failed fetch ("" -> None) was fetched a second time.
+            candidates = self._discover_image_urls(url) if url else []
             if not candidates:
                 return DownloadResult(
                     success=False,
@@ -3030,6 +3046,10 @@ class DownloadManager:
         raw_low = (msg or "").lower()
         if PRIVATE_URL_ERROR.lower() in raw_low:
             return PRIVATE_URL_ERROR  # not "private video, needs cookies"
+        from bot.services.dl_queue import QUEUE_FULL_TEXT
+
+        if QUEUE_FULL_TEXT.lower() in raw_low:
+            return QUEUE_FULL_TEXT
         msg = _clean_extractor_message(msg)
         low = msg.lower()
         if (

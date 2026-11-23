@@ -219,6 +219,13 @@ def _fetch_html(url: str) -> str:
             },
         )
         with deadline(20), urlopen(req, timeout=15) as resp:  # total, not per read
+            headers = getattr(resp, "headers", None)
+            ctype = headers.get("Content-Type") if headers is not None else None
+            ctype = ctype.lower() if isinstance(ctype, str) else ""
+            if ctype and not any(t in ctype for t in ("html", "xml", "text/plain")):
+                # An image or video, not a page: reading 1.5 MB of it as text
+                # (and caching ~3 MB of decoded string for 10 min) helps nobody.
+                return ""
             data = resp.read(1_500_000)
         return data.decode("utf-8", "replace")
     except Exception as e:

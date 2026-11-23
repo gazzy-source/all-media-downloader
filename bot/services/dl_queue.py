@@ -20,7 +20,7 @@ import time
 from collections import Counter
 from typing import Any, Awaitable, Callable
 
-from bot.config import MAX_CONCURRENT_DOWNLOADS
+from bot.config import MAX_CONCURRENT_DOWNLOADS, QUEUE_MAX_WAITING
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +31,26 @@ PER_USER = 2
 PRIORITY_AGING_S = 60.0
 
 
+QUEUE_FULL_TEXT = "The bot is very busy right now. Please try again in a minute."
+
+
+class QueueFull(RuntimeError):
+    """
+    Too many jobs already waiting. Every waiting job holds one of the
+    bot's concurrent-update slots; a burst that filled them delayed
+    everything else, including payment confirmations Telegram wants
+    answered within 10 s.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(QUEUE_FULL_TEXT)
+
+
 class DownloadQueue:
-    def __init__(self, slots: int, per_user: int = PER_USER) -> None:
+    def __init__(self, slots: int, per_user: int = PER_USER,
+                 max_waiting: int = QUEUE_MAX_WAITING) -> None:
         self.slots = max(1, slots)
+        self.max_waiting = max(1, max_waiting)
         self.per_user = max(1, per_user)
         self.running = 0
         self._running_by: Counter = Counter()
@@ -90,6 +107,8 @@ class DownloadQueue:
         priority: bool = False,
         owner: Any = None,
     ) -> Any:
+        if len(self._waiting) >= self.max_waiting:
+            raise QueueFull
         entry = (0 if priority else 1, next(self._tickets), owner, time.monotonic())
         self._waiting.append(entry)
         self._wake()  # positions behind a priority job just moved

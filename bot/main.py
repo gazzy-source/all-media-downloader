@@ -10,6 +10,7 @@ import time
 
 from telegram import Update
 from telegram.ext import (
+    ChatMemberHandler,
     Application,
     CallbackQueryHandler,
     ChosenInlineResultHandler,
@@ -558,6 +559,8 @@ def build_app() -> Application:
     app.add_handler(PreCheckoutQueryHandler(premium.handle_precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, premium.handle_successful_payment))
     app.add_handler(MessageHandler(_RefundedPayment(), premium.handle_refunded_payment))
+    app.add_handler(ChatMemberHandler(premium.handle_my_chat_member,
+                                      ChatMemberHandler.MY_CHAT_MEMBER))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     # Inline mode: @bot <link> in any chat

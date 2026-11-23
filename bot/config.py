@@ -67,6 +67,8 @@ ADMIN_IDS: set[int] = {
 
 # Parallel user jobs (5 is fine if MemoryMax ~700M+ and progressive formats)
 MAX_CONCURRENT_DOWNLOADS: int = _env_int("MAX_CONCURRENT_DOWNLOADS", 5)
+# Jobs allowed to wait for a slot; beyond this, "busy, try in a minute".
+QUEUE_MAX_WAITING: int = max(1, _env_int("QUEUE_MAX_WAITING", 40))
 MAX_FILE_SIZE_MB: float = _env_float("MAX_FILE_SIZE_MB", 49)
 MAX_FILE_SIZE_BYTES: int = int(MAX_FILE_SIZE_MB * 1024 * 1024)
 # Uploads to Telegram at once, and MB of files in flight (see upload_gate.py).
@@ -127,6 +129,10 @@ DOWNLOAD_PACKS: tuple[tuple[int, int], ...] = parse_packs(
 # capped per UTC day: a lifetime allowance per chat was a loophole, since a
 # new chat is free to create. /approvefree lifts the cap.
 CHAT_DAILY_DOWNLOADS: int = max(0, _env_int("CHAT_DAILY_DOWNLOADS", 10))
+# Free chats per person who adds the bot (each still capped per day): without
+# it, N throwaway channels gave 10N free downloads a day. Removing the bot from
+# a chat frees its slot. Chats added before this existed stay free.
+FREE_CHATS_PER_USER: int = max(0, _env_int("FREE_CHATS_PER_USER", 3))
 # Accounts that have bought a pack get this many times the hourly limit and
 # go ahead of free users in the download queue.
 PAID_RATE_MULT: int = max(1, _env_int("PAID_RATE_MULT", 5))

@@ -125,7 +125,7 @@ class TestAccount:
         assert hd._actor_id(fx.update(anon)) == -100200
         fwd = fx.msg("x")
         fwd.sender_chat, fwd.is_automatic_forward = SimpleNamespace(id=-100555), True
-        assert hd._actor_id(fx.update(fwd)) == -100555, "the linked channel's post"
+        assert hd._actor_id(fx.update(fwd)) == -100200, "the mirror counts against the group"
         assert hd._actor_id(fx.update(fx.msg("x"))) == fx.user.id
 
     def test_posting_as_your_own_channel_is_not_a_fresh_allowance(self, fx):

@@ -34,7 +34,7 @@ from bot.keyboards.menus import (
     subtitle_lang_keyboard,
 )
 from bot.services import activity, inline_cache, jobs, quota, user_prefs
-from bot.services.dl_queue import download_queue
+from bot.services.dl_queue import QueueFull, download_queue
 from bot.services.upload_gate import UploadCancelled, upload_gate
 from bot.utils import redact
 from bot.utils.texts import (
@@ -115,7 +115,10 @@ def _actor_id(update: Update) -> int | None:
         if chat is None or chat.type in ("channel", "private") or sc_id == chat.id:
             return sc_id
         if getattr(msg, "is_automatic_forward", False):
-            return sc_id  # the linked channel's own post, mirrored here
+            # The linked channel's post, mirrored into its discussion group.
+            # Counted against the group: on the channel's own id, the post
+            # and its copy both took from the channel's daily cap.
+            return chat.id
         return None
     user = update.effective_user
     if user:
@@ -450,7 +453,10 @@ async def auto_download_flow(
     except Exception as e:
         jobs.drop(job)
         ticker.cancel()
-        logger.exception("auto download crashed")
+        if isinstance(e, QueueFull):
+            logger.warning("queue full: refused a download for %s", redact.uid(actor))
+        else:
+            logger.exception("auto download crashed")
         emit_terminal(telemetry_id, "failure", **{"class": classify_failure(str(e))})
         record_download(actor, url, "", platform, mode, quality, False, error=str(e))
         try:
@@ -1536,7 +1542,11 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
     except Exception as e:
         jobs.drop(job)
         ticker.cancel()
-        logger.exception("download crashed")
+        if isinstance(e, QueueFull):
+            logger.warning("queue full: refused a download for %s",
+                           redact.uid(session.user_id))
+        else:
+            logger.exception("download crashed")
         emit_terminal(session.telemetry_id, "failure", **{"class": classify_failure(str(e))})
         record_download(
             session.user_id,
@@ -1764,6 +1774,8 @@ async def _replace_channel_post(
     way.
     """
     sent = await _send_media(context, chat_id, path, result, caption="", reply_markup=None)
+    if sent is _DELIVERED_UNCONFIRMED:
+        return "sent"  # maybe never arrived: the channel must not lose the link too
     if remember is not None:
         remember(sent)
     if await _try_delete(context, chat_id, source_message_id):
@@ -1883,9 +1895,12 @@ async def _send_media_attempts(context, chat_id, path, result, caption, filename
                 # The whole request went out and only Telegram's answer timed
                 # out: it has most likely posted the file already. Re-sending
                 # would post it twice in the user's chat (as _send_cached
-                # assumes). A private storage upload passes duplicate_ok: it
-                # needs the file_id, and a second copy there is harmless.
-                raise last_err
+                # assumes). Reported as delivered-unconfirmed, like the cached
+                # path: it counts as a download, and the user isn't told
+                # "upload failed" for a file they got. A private storage upload
+                # passes duplicate_ok: it needs the file_id, and a second copy
+                # there is harmless.
+                return _DELIVERED_UNCONFIRMED
             if attempt < attempts:
                 await _sleep(2 * attempt)
                 # Retry the SAME media send — switching upload type mid-retry

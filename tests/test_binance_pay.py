@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
 import itertools
+import json
+import urllib.parse
 
 import pytest
 
@@ -97,3 +102,219 @@ def test_amount_not_reused_within_late_grace(monkeypatch):
     # once the grace is over the amount is free again
     monkeypatch.setattr(bp, "randint", lambda a, b: old_suffix)
     assert bp.create_order(200, 100, now=25 * 3600)["units"] == first["units"]
+
+
+# ---- matching and polling ---------------------------------------------------
+T0 = 1_700_000_000.0
+
+
+def _row(tx, units, t, **kw):
+    r = {"orderType": "C2C", "transactionId": tx, "transactionTime": int(t * 1000),
+         "amount": bp.fmt_units(units), "currency": "USDT",
+         "payerInfo": {"binanceId": "9"}}
+    r.update(kw)
+    return r
+
+
+def _fetcher(rows):
+    def fetch(start_ms, end_ms):
+        return [r for r in rows if start_ms <= r["transactionTime"] <= end_ms]
+    return fetch
+
+
+def _bought(user):
+    return quota.status(user)["bought"]
+
+
+def _cursor():
+    with bp.closing(bp._connect()) as con:
+        r = con.execute("SELECT v FROM binance_kv WHERE k='cursor_ms'").fetchone()
+    return r[0] if r else None
+
+
+def _payments():
+    with bp.closing(bp._connect()) as con:
+        return con.execute("SELECT COUNT(*) FROM binance_payments").fetchone()[0]
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_exact_payment_credits():
+    o = bp.create_order(7, 100, now=T0)
+    ev = bp.poll_once(_fetcher([_row("t1", o["units"], T0 + 60)]), now=T0 + 120)
+    assert [(e["kind"], e["reason"], e["user"], e["downloads"], e["order_id"], e["tx"],
+             e["amount"]) for e in ev] == [
+        ("paid", "matched", 7, 100, o["id"], "t1", bp.fmt_units(o["units"]))]
+    assert _bought(7) == 100
+    assert bp._order(o["id"])["status"] == "paid"
+
+
+def test_same_tx_twice_credits_once():
+    o = bp.create_order(7, 100, now=T0)
+    f = _fetcher([_row("t1", o["units"], T0 + 60)])
+    assert len(bp.poll_once(f, now=T0 + 120)) == 1
+    assert bp.poll_once(f, now=T0 + 180) == []
+    assert _bought(7) == 100
+
+
+def test_second_transfer_same_amount_goes_to_review():
+    o = bp.create_order(7, 100, now=T0)
+    rows = [_row("t1", o["units"], T0 + 60)]
+    bp.poll_once(_fetcher(rows), now=T0 + 120)
+    rows.append(_row("t2", o["units"], T0 + 130))
+    ev = bp.poll_once(_fetcher(rows), now=T0 + 140)
+    assert [(e["kind"], e["reason"], e["tx"]) for e in ev] == [
+        ("review", "already_paid", "t2")]
+    assert _bought(7) == 100
+
+
+def test_ignores_outgoing_and_non_c2c():
+    o = bp.create_order(7, 100, now=T0)
+    rows = [_row("t1", o["units"], T0 + 60, amount="-" + bp.fmt_units(o["units"])),
+            _row("t2", o["units"], T0 + 61, orderType="PAY"),
+            _row("t3", o["units"], T0 + 62, currency="BUSD")]
+    assert bp.poll_once(_fetcher(rows), now=T0 + 120) == []
+    assert _payments() == 0
+    assert _bought(7) == 0
+
+
+def test_wrong_amount_goes_to_review():
+    bp.create_order(7, 100, now=T0)
+    ev = bp.poll_once(_fetcher([_row("t1", U, T0 + 60)]), now=T0 + 120)
+    assert [(e["kind"], e["reason"], e["user"], e["amount"]) for e in ev] == [
+        ("review", "unmatched", None, "1.0000")]
+    assert _bought(7) == 0
+
+
+def test_late_payment_goes_to_review():
+    o = bp.create_order(7, 100, now=T0)
+    late = o["expires"] + 3600
+    ev = bp.poll_once(_fetcher([_row("t1", o["units"], late)]), now=late + 10)
+    assert [(e["kind"], e["reason"], e["user"]) for e in ev] == [("review", "late", 7)]
+    assert _bought(7) == 0
+    assert bp._order(o["id"])["status"] == "review"
+
+
+def test_payment_before_order_is_unmatched():
+    o = bp.create_order(7, 100, now=T0)
+    ev = bp.poll_once(_fetcher([_row("t1", o["units"], T0 - 5)]), now=T0 + 120)
+    assert ev[0]["reason"] == "unmatched"
+
+
+def test_payment_after_grace_is_unmatched():
+    o = bp.create_order(7, 100, now=T0)
+    t = o["expires"] + bp.LATE_GRACE + 5
+    ev = bp.poll_once(_fetcher([_row("t1", o["units"], t)]), now=t + 1)
+    assert ev[0]["reason"] == "unmatched"
+
+
+def test_expired_status_but_in_window_still_credits():
+    o = bp.create_order(7, 100, now=T0)
+    ev = bp.poll_once(_fetcher([_row("t1", o["units"], o["expires"] - 1)]),
+                      now=o["expires"] + 500)
+    assert ev[0]["kind"] == "paid" and _bought(7) == 100
+
+
+def test_full_page_is_bisected():
+    rows = [_row(f"t{i}", U + 1, T0 + i) for i in range(150)]
+    calls = []
+
+    def fetch(s, e):
+        calls.append((s, e))
+        return [r for r in rows if s <= r["transactionTime"] <= e][:100]
+    ev = bp.poll_once(fetch, now=T0 + 200)
+    assert sorted(e["tx"] for e in ev) == sorted(r["transactionId"] for r in rows)
+    assert len(calls) > 1
+
+
+def test_binance_error_keeps_cursor():
+    o = bp.create_order(7, 100, now=T0)
+    bp.poll_once(_fetcher([_row("t1", o["units"], T0 + 60)]), now=T0 + 120)
+    before = _cursor()
+    assert before == str(int((T0 + 60) * 1000))
+
+    def boom(s, e):
+        raise bp.BinanceError("down")
+    with pytest.raises(bp.BinanceError):
+        bp.poll_once(boom, now=T0 + 500)
+    assert _cursor() == before
+
+
+def test_not_saved_keeps_cursor_and_payment(monkeypatch):
+    o = bp.create_order(7, 100, now=T0)
+    rows = [_row("t1", o["units"], T0 + 60)]
+
+    def nope(*a, **k):
+        raise quota.NotSaved("disk")
+    with monkeypatch.context() as m:
+        m.setattr(quota, "add_pack", nope)
+        with pytest.raises(quota.NotSaved):
+            bp.poll_once(_fetcher(rows), now=T0 + 120)
+    assert _cursor() is None and _payments() == 0
+    ev = bp.poll_once(_fetcher(rows), now=T0 + 130)
+    assert ev[0]["kind"] == "paid" and _bought(7) == 100
+
+
+def test_restart_mid_order_still_credits(tmp_path):
+    o = bp.create_order(7, 100, now=T0)
+    bp._reset_for_tests(tmp_path / "q.sqlite3")
+    ev = bp.poll_once(_fetcher([_row("t1", o["units"], T0 + 60)]), now=T0 + 120)
+    assert ev[0]["kind"] == "paid"
+
+
+def test_needs_poll():
+    assert bp.needs_poll(now=T0) is False
+    o = bp.create_order(7, 100, now=T0)
+    assert bp.needs_poll(now=T0 + 10) is True
+    assert bp.needs_poll(now=o["expires"] + 3600) is True  # expired, unpaid, in grace
+    assert bp.needs_poll(now=o["expires"] + bp.LATE_GRACE + 1) is False
+    bp.poll_once(_fetcher([_row("t1", o["units"], T0 + 60)]), now=T0 + 120)
+    assert bp.needs_poll(now=T0 + 130) is False  # paid
+
+
+def test_credit_manually():
+    o = bp.create_order(7, 100, now=T0)
+    late = o["expires"] + 3600
+    bp.poll_once(_fetcher([_row("t1", o["units"], late)]), now=late + 10)
+    st = bp.credit_manually("t1", 8, 100)
+    assert st["bought"] == 100 and _bought(8) == 100
+    with pytest.raises(ValueError):
+        bp.credit_manually("t1", 8, 100)
+    with pytest.raises(KeyError):
+        bp.credit_manually("nope", 8, 100)
+    assert _bought(7) == 0
+
+
+def test_signature(monkeypatch):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["req"], seen["timeout"] = req, timeout
+        return _Resp(json.dumps({"code": "000000", "success": True,
+                                 "data": [{"transactionId": "x"}]}).encode())
+    monkeypatch.setattr(bp.urllib.request, "urlopen", fake_urlopen)
+    assert bp.fetch_transactions(1000, 2000) == [{"transactionId": "x"}]
+    req = seen["req"]
+    base, _, qs = req.full_url.partition("?")
+    assert base == "https://api.binance.com/sapi/v1/pay/transactions"
+    unsigned, _, sig = qs.rpartition("&signature=")
+    assert sig == hmac.new(b"s", unsigned.encode(), hashlib.sha256).hexdigest()
+    q = dict(urllib.parse.parse_qsl(unsigned))
+    assert (q["startTime"], q["endTime"], q["limit"], q["recvWindow"]) == (
+        "1000", "2000", "100", "10000") and "timestamp" in q
+    assert req.get_header("X-mbx-apikey") == "k"
+    assert seen["timeout"] == 15
+
+
+@pytest.mark.parametrize("body", [b"not json", b'{"success": false, "msg": "x"}', b"[1]"])
+def test_fetch_bad_response_raises(monkeypatch, body):
+    monkeypatch.setattr(bp.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Resp(body))
+    with pytest.raises(bp.BinanceError):
+        bp.fetch_transactions(1, 2)

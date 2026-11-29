@@ -850,7 +850,9 @@ def _base_opts(
         # ffmpeg downloads (live/delegated HLS, DASH, RTMP): give up on 30 s
         # of silence. The wall clock (deadline.install_ffmpeg_guard) bounds a
         # stream that keeps sending.
-        "external_downloader_args": {"ffmpeg_i": ["-rw_timeout", "30000000"]},
+        # -fs: the byte cap, which progress hooks can't apply to ffmpeg.
+        "external_downloader_args": {"ffmpeg_i": ["-rw_timeout", "30000000"],
+                                     "ffmpeg_o": ["-fs", str(DOWNLOAD_MAX_BYTES)]},
         "buffersize": 1024 * 256,
         # NOTE: http_chunk_size is NOT set globally. It makes yt-dlp fetch via
         # 10 MB Range requests, which breaks fragmented HLS/DASH downloads — the

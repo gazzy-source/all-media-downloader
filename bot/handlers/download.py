@@ -325,7 +325,12 @@ def _is_link_only_post(msg) -> bool:
     # domains gain https://, a trailing "." or "!" is trimmed), so taking ITS
     # results out of the text left those behind and the post looked like
     # commentary.
-    rest = BARE_URL_RE.sub(" ", URL_RE.sub(" ", text))
+    # Bare domains count only when there is no scheme link, exactly as
+    # extract_urls() reads them: "https://a youtube.com/b" downloads only a,
+    # so the bare one is text that deleting the post would lose.
+    rest = URL_RE.sub(" ", text)
+    if rest == text:
+        rest = BARE_URL_RE.sub(" ", text)
     return not rest.strip(" \n\t,;|-•" + _TRAILING)
 
 

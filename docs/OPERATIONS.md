@@ -35,7 +35,7 @@ The bot's private-address guard (`bot/utils/deadline.py`) checks Python socket c
 
 - `deploy/mediabot-egress.sh` builds an owner-matched `MEDIABOT_EGRESS` chain for the bot user. It allows DNS to `127.0.0.53`/`127.0.0.54` (UDP and TCP 53) and the host-local endpoints in `ALLOW_LOCAL` (default WARP SOCKS `127.0.0.1:40000` and the PO-token provider `127.0.0.1:4416`). It rejects `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `0/8`, `224/4`, broadcast and the host's own addresses. For IPv6 it rejects `::1`, `fc00::/7`, `fe80::/10`, multicast, IPv4-mapped and NAT64. It fails closed: if a rule fails, the chain rejects everything. `BOT_USER` (default `mediabot`) selects the user.
 - `deploy/systemd/mediabot-egress.service` runs it at boot, before the bot.
-- The VM's live chain predates this copy and has the same allow list and inward IPv4/IPv6 ranges, but not the host-local, broadcast, multicast, mapped and NAT64 rejects. The repository version has not been applied on the VM yet. To apply it:
+- The VM's live chain predates this copy and has the same allow list and inward IPv4/IPv6 ranges (including `224/4`), but not the host-local, IPv4 broadcast, IPv6 multicast, IPv4-mapped and NAT64 rejects. The repository version has not been applied on the VM yet. To apply it:
 
   ```bash
   sudo install -m 755 deploy/mediabot-egress.sh /usr/local/sbin/mediabot-egress

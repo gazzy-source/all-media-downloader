@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import secrets
@@ -146,6 +147,18 @@ _MAX_LOOKBACK_MS = 85 * 24 * 3600 * 1000  # Binance keeps ~90 days
 _OVERLAP_MS = 5 * 60 * 1000
 
 
+def _http_detail(e: urllib.error.HTTPError) -> str:
+    """'http 400: -2015 Invalid API-key...' from Binance's error body, <= 200 chars."""
+    msg = f"http {e.code}"
+    try:
+        err = json.loads(e.read(2000).decode("utf-8", "replace"))
+        if isinstance(err, dict) and ("code" in err or "msg" in err):
+            msg += f": {err.get('code', '')} {err.get('msg', '')}".rstrip()
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return msg[:200]
+
+
 def fetch_transactions(start_ms: int, end_ms: int) -> list[dict]:
     """One signed, read-only call for Pay history rows in [start_ms, end_ms]."""
     qs = urllib.parse.urlencode({
@@ -158,8 +171,8 @@ def fetch_transactions(start_ms: int, end_ms: int) -> list[dict]:
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise BinanceError(f"http {e.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise BinanceError(_http_detail(e)) from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise BinanceError(f"{type(e).__name__}") from None
     if not isinstance(body, dict) or body.get("success") is False:
         raise BinanceError("api refused the request")
@@ -177,8 +190,8 @@ def _collect(fetch, start_ms: int, end_ms: int, out: dict[str, dict]) -> None:
         _collect(fetch, start_ms, mid, out)
         _collect(fetch, mid + 1, end_ms, out)
         return
-    if len(rows) >= _PAGE:
-        log.warning("binance: %d rows inside one second, some may be missing", len(rows))
+    if len(rows) >= _PAGE:  # cannot split further: fail closed, retry next poll
+        raise BinanceError(f"{len(rows)} rows inside one second")
     for r in rows:
         out[str(r.get("transactionId"))] = r
 
@@ -188,20 +201,35 @@ def _kv_get(con: sqlite3.Connection, k: str) -> str | None:
     return r[0] if r else None
 
 
-def _parse(row: dict) -> tuple[str, int, float] | None:
-    """(tx, units, tx_time_seconds) for an incoming USDT C2C row, else None."""
-    if row.get("orderType") != "C2C" or str(row.get("currency", "")).upper() != "USDT":
+def _parse(row: dict) -> tuple[str, int, float, bool, str] | None:
+    """(tx, units, tx_time_seconds, supported, shown_amount) for an incoming C2C row.
+
+    Outgoing, zero and non-C2C rows give None. Incoming rows that are not exact
+    USDT amounts come back unsupported so an admin sees them; they never credit.
+    """
+    if row.get("orderType") != "C2C":
         return None
     try:
-        units = to_units(str(row["amount"]))
         t = int(row["transactionTime"]) / 1000  # Binance ms -> order seconds
         tx = str(row["transactionId"])
     except (KeyError, ValueError, TypeError):
         return None
-    return (tx, units, t) if units > 0 and tx else None
+    amount = str(row.get("amount", "")).strip()
+    if not tx or not amount or amount.startswith("-"):
+        return None
+    try:
+        units = to_units(amount)
+    except (ValueError, TypeError):
+        units = None
+    if units == 0:
+        return None
+    if units is None or str(row.get("currency", "")).upper() != "USDT":
+        return tx, units or 0, t, False, fmt_units(units) if units else amount
+    return tx, units, t, True, fmt_units(units)
 
 
-def _handle(row: dict, tx: str, units: int, t: float, now: float) -> dict | None:
+def _handle(row: dict, tx: str, units: int, t: float, now: float, supported: bool,
+            shown: str) -> dict | None:
     with _write_lock, closing(_connect()) as con:
         if con.execute("SELECT 1 FROM binance_payments WHERE transaction_id=?",
                        (tx,)).fetchone():
@@ -209,8 +237,10 @@ def _handle(row: dict, tx: str, units: int, t: float, now: float) -> dict | None
         _expire(con, now)
         o = con.execute(
             "SELECT * FROM binance_orders WHERE units=? AND created<=? AND ? <= expires+? "
-            "ORDER BY created DESC LIMIT 1", (units, t, t, LATE_GRACE)).fetchone()
-        if o is None:
+            "ORDER BY created DESC LIMIT 1", (units, t, t, LATE_GRACE)).fetchone()             if supported else None
+        if not supported:
+            outcome, reason = "review", "unsupported"
+        elif o is None:
             outcome, reason = "review", "unmatched"
         elif o["status"] in ("paid", "review"):
             outcome, reason = "review", "already_paid"
@@ -229,7 +259,7 @@ def _handle(row: dict, tx: str, units: int, t: float, now: float) -> dict | None
         con.execute("BEGIN IMMEDIATE")
         try:
             con.execute("INSERT INTO binance_payments VALUES (?,?,?,?,?,?,?,?)",
-                        (tx, units, "USDT", t, payer, outcome,
+                        (tx, units, str(row.get("currency", "")).upper(), t, payer, outcome,
                          o["id"] if o else None, json.dumps(row)))
             if o is not None and reason != "already_paid":
                 con.execute("UPDATE binance_orders SET status=?, tx=? WHERE id=?",
@@ -241,7 +271,7 @@ def _handle(row: dict, tx: str, units: int, t: float, now: float) -> dict | None
     return {"kind": outcome, "user": o["user"] if o else None,
             "downloads": o["downloads"] if o else None,
             "order_id": o["id"] if o else None, "tx": tx,
-            "amount": fmt_units(units), "reason": reason}
+            "amount": shown, "reason": reason}
 
 
 def poll_once(fetch=fetch_transactions, now: float | None = None) -> list[dict]:
@@ -256,8 +286,8 @@ def poll_once(fetch=fetch_transactions, now: float | None = None) -> list[dict]:
     _collect(fetch, start, now_ms, found)
     parsed = [p + (r,) for r in found.values() if (p := _parse(r))]
     events, newest = [], cursor_ms
-    for tx, units, t, row in sorted(parsed, key=lambda p: p[2]):
-        ev = _handle(row, tx, units, t, now)
+    for tx, units, t, ok, shown, row in sorted(parsed, key=lambda p: p[2]):
+        ev = _handle(row, tx, units, t, now, ok, shown)
         if ev:
             events.append(ev)
         newest = max(newest, int(row["transactionTime"]))
@@ -286,14 +316,23 @@ def credit_manually(tx: str, user: int, downloads: int) -> dict:
             raise KeyError(tx)
         if p["outcome"] != "review":
             raise ValueError("already credited")
+        with closing(quota._connect()) as qcon:
+            held = qcon.execute("SELECT account_id FROM charges WHERE charge_id=?",
+                                (f"binance:{tx}",)).fetchone()
+        if held is not None and held[0] != user:
+            raise ValueError(f"already credited to {held[0]}")
         quota.add_pack(user, user, charge_id=f"binance:{tx}", stars=0, downloads=downloads)
         con.execute("BEGIN IMMEDIATE")
-        con.execute("UPDATE binance_payments SET outcome='manual' WHERE transaction_id=?",
-                    (tx,))
-        if p["order_id"]:
-            con.execute("UPDATE binance_orders SET status='paid', tx=? WHERE id=? "
-                        "AND status!='paid'", (tx, p["order_id"]))
-        con.execute("COMMIT")
+        try:
+            con.execute("UPDATE binance_payments SET outcome='manual' "
+                        "WHERE transaction_id=?", (tx,))
+            if p["order_id"]:
+                con.execute("UPDATE binance_orders SET status='paid', tx=? WHERE id=? "
+                            "AND status!='paid'", (tx, p["order_id"]))
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
     return quota.status(user)
 
 

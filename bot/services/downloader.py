@@ -1375,6 +1375,27 @@ def _yt_strategies(*, has_cookies: bool) -> list[dict[str, Any]]:
     return [*ladder, android, android_vr]
 
 
+def _bot_wall_escape(strats: list[dict[str, Any]], after: int) -> int | None:
+    """
+    The next rung after `after` that can get past an IP-level bot wall, or None.
+
+    A repeated "confirm you're not a bot" means YouTube refuses the exit IP, so
+    the other cookieless clients would only fail the same way. Two rungs are
+    measured to get through anyway (2026-11-29, WARP exit walled for every
+    cookieless client): the signed-in cookie rung (3/3, full quality) and the
+    `android` client (360p progressive). `android_vr` is not one: it lists
+    format 18 but 403s on the stream.
+    """
+    for j in range(after + 1, len(strats)):
+        s = strats[j]
+        if s.get("use_cookies") is True or s.get("refresh_cookies"):
+            return j
+        yt_args = (s.get("extractor_args") or {}).get("youtube") or {}
+        if list(yt_args.get("player_client") or []) == ["android"]:
+            return j
+    return None
+
+
 def _remember_yt_strategy(original_index: int, *, download: bool) -> None:
     global _YT_WINNER_META, _YT_WINNER_DL
     global _YT_WINNER_META_AT, _YT_WINNER_DL_AT
@@ -1586,7 +1607,10 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
         # starved the pool for the next request. Stop trying more strategies
         # while there is still time to return.
         deadline = time.monotonic() + max(5, EXTRACT_TIMEOUT - 5)
+        skip_to = 0  # past a persistent bot wall: only rungs that can beat it
         for si, strat in enumerate(strats):
+            if si < skip_to:
+                continue
             if si and time.monotonic() > deadline:
                 logger.warning(
                     "Metadata deadline hit after %s strategies for %s",
@@ -1661,11 +1685,19 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
                 if _is_youtube_bot_wall(err):
                     bot_wall_failures += 1
                     if bot_wall_failures >= 2:
+                        nxt = _bot_wall_escape(strats, si)
+                        if nxt is None:
+                            logger.warning(
+                                "YouTube anti-bot refusal persisted across two attempts; "
+                                "stopping the metadata strategy ladder"
+                            )
+                            raise
                         logger.warning(
-                            "YouTube anti-bot refusal persisted across two attempts; "
-                            "stopping the metadata strategy ladder"
+                            "YouTube anti-bot refusal persisted; skipping to strategy=%s",
+                            _yt_strategy_label(strats[nxt], opts),
                         )
-                        raise
+                        skip_to = nxt
+                        continue
                 else:
                     bot_wall_failures = 0
                 if (
@@ -2592,7 +2624,10 @@ class DownloadManager:
         attempt_no = 0
         # No NEW attempt starts past this; an in-flight transfer still finishes.
         attempt_deadline = time.monotonic() + DOWNLOAD_ATTEMPT_BUDGET
+        skip_to = 0  # past a persistent bot wall: only rungs that can beat it
         for si, strat in enumerate(strategies):
+            if si < skip_to:
+                continue
             if si and time.monotonic() > attempt_deadline:
                 logger.warning(
                     "Download attempt budget (%ss) spent after %s strategies: %s",
@@ -2735,11 +2770,19 @@ class DownloadManager:
                     if _is_youtube_bot_wall(err):
                         bot_wall_failures += 1
                         if bot_wall_failures >= 2:
+                            nxt = _bot_wall_escape(strategies, si)
+                            if nxt is None:
+                                logger.warning(
+                                    "YouTube anti-bot refusal persisted across two attempts; "
+                                    "stopping the download strategy ladder"
+                                )
+                                raise
                             logger.warning(
-                                "YouTube anti-bot refusal persisted across two attempts; "
-                                "stopping the download strategy ladder"
+                                "YouTube anti-bot refusal persisted; skipping to strategy=%s",
+                                _yt_strategy_label(strategies[nxt], attempt_opts),
                             )
-                            raise
+                            skip_to = nxt
+                            break  # out of this strategy's formats
                     else:
                         bot_wall_failures = 0
                     if "no video formats" in err or "only images" in err:

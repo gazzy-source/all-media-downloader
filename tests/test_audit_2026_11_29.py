@@ -818,3 +818,201 @@ class TestPerAccountCaps:
         gate.set()
         await asyncio.gather(*tasks)
         assert refunds.count(42) >= 1
+
+
+# B6 / H1 / H2 / B13 ------------------------------------------ network guards
+import socket  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def _listener():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    return srv
+
+
+def _http_server(handler):
+    """A loopback HTTP server; `handler(conn)` answers each connection."""
+    srv = _listener()
+    stop = threading.Event()
+
+    def loop():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            threading.Thread(target=handler, args=(conn, stop), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, stop
+
+
+class TestFragmentThreadsAreGuarded:
+    def test_fragment_pool_threads_inherit_the_address_guard(self):
+        import bot.services.downloader  # noqa: F401  (installs the guards)
+        from yt_dlp.downloader import fragment
+
+        from bot.utils.deadline import PrivateAddressRefused, deadline, public_only
+
+        srv = _listener()
+        port = srv.getsockname()[1]
+
+        def connect():
+            s = socket.socket()
+            s.settimeout(2)
+            try:
+                s.connect(("127.0.0.1", port))
+                return "connected"
+            except PrivateAddressRefused:
+                return "refused"
+            finally:
+                s.close()
+
+        try:
+            with public_only(), deadline(60):
+                with fragment.concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    got = list(pool.map(lambda _: connect(), range(2)))
+            assert got == ["refused", "refused"]
+            # Outside a guarded job the same pool connects as before.
+            with fragment.concurrent.futures.ThreadPoolExecutor(1) as pool:
+                assert pool.submit(connect).result() == "connected"
+        finally:
+            srv.close()
+
+    def test_fragment_pool_threads_inherit_cancel(self):
+        import bot.services.downloader  # noqa: F401
+        from yt_dlp.downloader import fragment
+
+        from bot.utils.deadline import DeadlineExceeded, check, deadline
+
+        ev = threading.Event()
+        ev.set()
+        with deadline(60, cancel=ev):
+            with fragment.concurrent.futures.ThreadPoolExecutor(1) as pool:
+                fut = pool.submit(check)
+                with pytest.raises(DeadlineExceeded):
+                    fut.result()
+
+
+class TestCurlTransfersAreBounded:
+    def test_slow_drip_body_stops_at_the_deadline(self):
+        import bot.services.downloader  # noqa: F401
+        from curl_cffi import requests as cr
+
+        from bot.utils.deadline import deadline
+
+        def drip(conn, stop):
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                while not stop.is_set():
+                    conn.sendall(b"x")  # 2 bytes a second: beats any low-speed limit
+                    time.sleep(0.5)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        srv, stop = _http_server(drip)
+        port = srv.getsockname()[1]
+        started = time.monotonic()
+        try:
+            with pytest.raises(Exception):
+                with deadline(2):
+                    s = cr.Session()
+                    r = s.request("GET", f"http://127.0.0.1:{port}/", stream=True,
+                                  timeout=(18, 18))
+                    for _ in r.iter_content():
+                        pass
+            assert time.monotonic() - started < 10
+        finally:
+            stop.set()
+            srv.close()
+
+    def test_a_private_destination_is_refused_inside_a_job(self):
+        import bot.services.downloader  # noqa: F401
+        from curl_cffi import requests as cr
+
+        from bot.utils.deadline import deadline, public_only
+
+        def ok(conn, stop):
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
+            finally:
+                conn.close()
+
+        srv, stop = _http_server(ok)
+        port = srv.getsockname()[1]
+        try:
+            with pytest.raises(cr.RequestsError, match="non-public"):
+                with public_only(), deadline(20):
+                    cr.Session().request("GET", f"http://127.0.0.1:{port}/", timeout=5)
+            # Unguarded (the bot's own calls) it still works.
+            assert cr.Session().request("GET", f"http://127.0.0.1:{port}/",
+                                        timeout=5).text == "secret"
+        finally:
+            stop.set()
+            srv.close()
+
+
+class TestFfmpegHasAWallClock:
+    def test_external_downloader_wait_stops_at_the_deadline(self):
+        import subprocess
+        import sys
+
+        import bot.services.downloader  # noqa: F401
+        from yt_dlp.downloader import external
+
+        from bot.utils.deadline import DeadlineExceeded, deadline
+
+        started = time.monotonic()
+        proc = external.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              stdin=subprocess.PIPE)
+        try:
+            with pytest.raises(DeadlineExceeded):
+                with deadline(1):
+                    proc.wait()
+            assert time.monotonic() - started < 10
+            assert proc.poll() is not None, "ffmpeg was killed, not left running"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    def test_ffmpeg_gets_an_io_timeout(self):
+        from bot.services.downloader import _base_opts
+
+        args = _base_opts(host="example.com")["external_downloader_args"]["ffmpeg_i"]
+        assert "-rw_timeout" in args
+
+
+class TestPinterestProbeIsGuarded:
+    def test_type_probe_runs_under_public_only(self, monkeypatch):
+        import yt_dlp
+
+        from bot.services import media_detect
+        from bot.utils import deadline as dl
+
+        seen = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                seen.append(getattr(dl._local, "public", None))
+                return {"formats": [{"vcodec": "avc1", "height": 720}]}
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+        assert media_detect._detect_via_ytdlp("https://www.pinterest.com/pin/1/") == "video"
+        assert seen and seen[0] is not None

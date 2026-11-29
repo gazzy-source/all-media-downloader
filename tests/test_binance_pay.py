@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from bot import config
@@ -18,7 +20,7 @@ def ledger(tmp_path):
     yield
     quota.flush()
     quota._reset_for_tests(tmp_path / "unused.sqlite3", enabled=False)
-    bp._reset_for_tests(tmp_path / "unused.sqlite3")
+    bp._reset_for_tests(tmp_path / "unused.sqlite3", pay_id="", key="", secret="")
 
 
 def test_units_are_exact():
@@ -35,6 +37,10 @@ def test_units_are_exact():
 
 def test_parse_usdt_packs():
     assert config.parse_usdt_packs("100:1,10000:50,bad,5:0") == ((100, U), (10000, 50 * U))
+
+
+def test_parse_usdt_packs_rejects_unicode_digits():
+    assert config.parse_usdt_packs("²:1,5:²,7:1") == ((7, U),)
 
 
 def test_only_packs_also_sold_for_stars(tmp_path):
@@ -77,3 +83,17 @@ def test_expired_orders_free_their_amount():
 def test_unknown_pack_rejected():
     with pytest.raises(ValueError):
         bp.create_order(7, 999)
+
+
+def test_amount_not_reused_within_late_grace(monkeypatch):
+    first = bp.create_order(1, 100, now=0)
+    old_suffix = (first["units"] - U) // 10_000
+    seq = itertools.cycle([old_suffix] + [s for s in range(1, 100) if s != old_suffix])
+    monkeypatch.setattr(bp, "randint", lambda a, b: next(seq))
+    now = 21 * 60  # order 1 has expired
+    units = [bp.create_order(u, 100, now=now)["units"] for u in range(2, 100)]
+    assert first["units"] not in units
+    assert len(set(units)) == 98
+    # once the grace is over the amount is free again
+    monkeypatch.setattr(bp, "randint", lambda a, b: old_suffix)
+    assert bp.create_order(200, 100, now=25 * 3600)["units"] == first["units"]

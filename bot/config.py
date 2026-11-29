@@ -161,7 +161,7 @@ def parse_usdt_packs(raw: str | None) -> tuple[tuple[int, int], ...]:
             units = to_units(usdt)
         except ValueError:
             continue
-        if n.strip().isdigit() and int(n) > 0 and units > 0 and all(p[0] != int(n) for p in out):
+        if re.fullmatch(r"\d+", n.strip()) and int(n) > 0 and units > 0 and all(p[0] != int(n) for p in out):
             out.append((int(n), units))
     return tuple(sorted(out))
 

@@ -41,11 +41,15 @@ fi
 # update never cuts a user's transfer. The bot's heartbeat says how busy it is.
 wait_idle() {
     for _ in $(seq 1 60); do
-        busy=$("$PY" - "$APP/data/heartbeat.json" <<'EOF' 2>/dev/null || echo 0
+        # The system python, not the venv one: this script runs as root, and
+        # the venv is writable by its owner.
+        busy=$(/usr/bin/python3 - "$APP/data/heartbeat.json" <<'EOF' 2>/dev/null || echo 0
 import json, sys, time
 d = json.load(open(sys.argv[1]))
 fresh = time.time() - d.get("ts", 0) < 120
-print((d.get("queue_running", 0) + d.get("queue_waiting", 0)) if fresh else 0)
+# "busy" also counts uploads, inline jobs and links being read (older
+# bots wrote only the queue fields).
+print(d.get("busy", d.get("queue_running", 0) + d.get("queue_waiting", 0)) if fresh else 0)
 EOF
 )
         [ "${busy:-0}" = "0" ] && return 0

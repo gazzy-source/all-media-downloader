@@ -21,6 +21,8 @@ class DownloadSession:
     # tapping user: the group for an anonymous admin (see _actor_id).
     account: int | None = None
     telemetry_id: str = ""
+    # The forum topic the link was posted in: files and errors go back there.
+    thread_id: int | None = None
     created_at: float = field(default_factory=time.time)
 
     # Filled after info extraction

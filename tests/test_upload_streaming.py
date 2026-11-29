@@ -142,8 +142,9 @@ async def test_all_six_upload_sites_stream_the_file(tmp_path, monkeypatch, kind,
             media = kw.get(name.removeprefix("send_"))
             contents.append(media.input_file_content)
             if name == fail:
-                # Preserve the existing non-network TelegramError fallback.
-                raise TelegramError("refused")
+                # A media-format rejection falls back to a document; other
+                # TelegramErrors propagate (audit 2026-11-29 B4).
+                raise BadRequest("wrong file type")
             return SimpleNamespace()
         return send
 
@@ -238,7 +239,10 @@ async def test_storage_upload_retries_a_read_timeout(tg, tmp_path, monkeypatch):
 # 5 --------------------------------------------- video -> document fallback
 async def test_video_refused_falls_back_to_document_with_the_whole_file(tg, tmp_path):
     f, data, res = _video(tmp_path)
-    tg.script["sendVideo"] = ["forbidden"]  # a non-network TelegramError (403)
+    # A media-format rejection. (A 403 used to fall back too and uploaded the
+    # whole file a second time to a chat that blocked the bot: audit
+    # 2026-11-29 B4, test_forbidden_is_not_retried_as_a_document below.)
+    tg.script["sendVideo"] = ["badrequest"]  # "wrong file type"
     await hd._send_media(tg.ctx, 1, f, res, "cap", attempts=1)
     (vreq, vbody), = tg.uploads("sendVideo")
     (dreq, dbody), = tg.uploads("sendDocument")
@@ -246,6 +250,16 @@ async def test_video_refused_falls_back_to_document_with_the_whole_file(tg, tmp_
     # must still send every byte (httpx seeks back to 0).
     assert _parts(dreq, dbody)["document"]["data"] == data
     assert int(dreq.headers["content-length"]) == len(dbody)
+
+
+async def test_forbidden_video_is_not_uploaded_again_as_a_document(tg, tmp_path):
+    from telegram.error import Forbidden
+
+    f, _, res = _video(tmp_path)
+    tg.script["sendVideo"] = ["forbidden"]  # 403: bot blocked
+    with pytest.raises(Forbidden):
+        await hd._send_media(tg.ctx, 1, f, res, "cap", attempts=1)
+    assert len(tg.uploads("sendVideo")) == 1 and not tg.uploads("sendDocument")
 
 
 # 6 ---------------------------------- a failed attempt is not kept alive
@@ -373,7 +387,9 @@ async def test_media_transport_and_flood_retries_are_unchanged(
 @pytest.mark.parametrize("failure,error,waits", [
     ("network", NetworkError, [2, 4]),
     ("timeout", TimedOut, [2, 4]),
-    ("retryafter", RetryAfter, [4, 4, 4]),
+    # No wait after the last attempt: it would only hold the upload slot
+    # (audit 2026-11-29 B12).
+    ("retryafter", RetryAfter, [4, 4]),
 ])
 async def test_media_retry_exhaustion_preserves_error_and_cleanup(
     tg, tmp_path, monkeypatch, kind, method, failure, error, waits,

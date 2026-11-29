@@ -393,15 +393,19 @@ class TestExecuteDownload:
         assert q.message.deleted, "status message cleaned from chat"
 
     async def test_media_error_falls_back_to_document(self, fx, monkeypatch, tmp_path):
-        """send_video failing with generic TelegramError must fall back to send_document."""
+        """send_video refused for its format must fall back to send_document.
+
+        Any other TelegramError (Forbidden, ChatMigrated...) propagates instead:
+        audit 2026-11-29 B4, tests/test_audit_2026_11_29.py.
+        """
         s = self._session()
         sessions.put(s)
         res = _ok_result(tmp_path)
         sent = []
 
         async def send_video_fail(chat_id, video=None, **kw):
-            from telegram.error import TelegramError
-            raise TelegramError("bad video")
+            from telegram.error import BadRequest
+            raise BadRequest("Wrong file type")
 
         async def send_doc_ok(chat_id, document=None, **kw):
             sent.append(("doc", chat_id))

@@ -33,11 +33,19 @@ Do not restart Docker, WARP, Kuma, networking, or unrelated VM services to deplo
 
 The bot's private-address guard (`bot/utils/deadline.py`) checks Python socket connects only, including yt-dlp's fragment workers. libcurl (impersonated requests for every non-YouTube host), ffmpeg and DNS rebinding go around it, so the host firewall is the control that actually keeps a crafted link away from loopback, the Docker bridge, the cloud metadata address and the tailnet. **Do not run the bot without it.** Docker Compose deployments get no equivalent.
 
-- `deploy/mediabot-egress.sh` builds an owner-matched `MEDIABOT_EGRESS` chain for the bot user. It allows DNS to `127.0.0.53`/`127.0.0.54` (UDP and TCP 53) and the host-local endpoints in `ALLOW_LOCAL` (default WARP SOCKS `127.0.0.1:40000` and the PO-token provider `127.0.0.1:4416`). It rejects `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `0/8`, `224/4`, broadcast and the host's own addresses. For IPv6 it rejects `::1`, `fc00::/7`, `fe80::/10`, multicast, IPv4-mapped and NAT64. It fails closed: if a rule fails, the chain rejects everything. `BOT_USER` (default `mediabot`) selects the user.
-- `deploy/systemd/mediabot-egress.service` runs it at boot, before the bot.
-- The VM's live chain predates this copy and has the same allow list and inward IPv4/IPv6 ranges (including `224/4`), but not the host-local, IPv4 broadcast, IPv6 multicast, IPv4-mapped and NAT64 rejects. The repository version has not been applied on the VM yet. To apply it:
+- `deploy/mediabot-egress.sh` builds an owner-matched `MEDIABOT_EGRESS` chain for the bot user (`BOT_USER`, default `mediabot`).
+  - It first returns `ESTABLISHED,RELATED` traffic, then allows DNS to `127.0.0.53`/`127.0.0.54` (UDP and TCP 53) and the host-local endpoints in `ALLOW_LOCAL`. The default is WARP SOCKS `127.0.0.1:40000` and the PO-token provider `127.0.0.1:4416`; IPv6 entries are written `[::1]:4416`. A malformed entry stops the script before any rule changes.
+  - IPv4 rejects: `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `0/8`, `192.0.0/24`, `198.18/15`, `224/4`, `240/4`, broadcast and the host's own addresses. IPv6 rejects: `::1`, `fc00::/7`, `fe80::/10`, multicast, IPv4-mapped, `64:ff9b::/96`, `64:ff9b:1::/48` and the host's own addresses.
+  - A re-run builds the rules in `MEDIABOT_EGRESS_NEW` and swaps it in, so the live chain is never empty. If building fails, the previous chain stays in force; on a first install the bot user is rejected outright until the script succeeds.
+- `deploy/systemd/mediabot-egress.service` runs it at boot, before the bot. It has no `Requires=`: if it fails, the bot still starts (without the backstop). Check `systemctl status mediabot-egress` after a reboot.
+- The bot logs one startup line, `network guards: socks=on curl=on fragments=on ffmpeg=on`. An `off` means a yt-dlp/curl_cffi update changed what that in-process guard patches; the firewall is then the only control for that path.
+- The VM's live chain predates this copy. It has the same allow list and inward ranges (including `224/4`), but not the `ESTABLISHED,RELATED` return, the host-local, `192.0.0/24`, `198.18/15`, `240/4`, broadcast, IPv6 multicast, IPv4-mapped and NAT64 rejects, or the swap-in rebuild. The repository version has not been applied on the VM yet. To apply it:
 
   ```bash
+  # 1. Compare what is live with what the script would build (dry-run on a copy first if unsure)
+  sudo iptables -S MEDIABOT_EGRESS; sudo ip6tables -S MEDIABOT_EGRESS
+  diff <(sudo cat /usr/local/sbin/mediabot-egress) deploy/mediabot-egress.sh
+  # 2. Install and run
   sudo install -m 755 deploy/mediabot-egress.sh /usr/local/sbin/mediabot-egress
   sudo install -m 644 deploy/systemd/mediabot-egress.service /etc/systemd/system/
   sudo systemctl daemon-reload && sudo systemctl enable mediabot-egress && sudo systemctl restart mediabot-egress
@@ -45,6 +53,7 @@ The bot's private-address guard (`bot/utils/deadline.py`) checks Python socket c
   ```
 
   Then check that the bot still reaches Telegram, WARP and the PO-token provider, and that `sudo -u mediabot curl -m 5 http://169.254.169.254/` is refused.
+- To undo, for IPv4 and IPv6 alike: `sudo iptables -D OUTPUT -m owner --uid-owner $(id -u mediabot) -j MEDIABOT_EGRESS` (and `ip6tables`), then `-F` and `-X` the chain; reinstall the previous `/usr/local/sbin/mediabot-egress` if you want the old rules back.
 - Residual risk: with `PROXY` set, libcurl connects only to the WARP SOCKS port, which the chain allows, so the chain never sees the real destination. Whether `warp-svc` will connect to private targets has not been verified. The in-process checks cover Python sockets (including the SOCKS destination) and refuse a curl response whose connected address is private. With a direct connection, though, the request has already been sent by the time that check runs.
 
 ## WARP memory guard

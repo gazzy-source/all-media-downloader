@@ -93,11 +93,10 @@ def create_order(user: int, downloads: int, now: float | None = None) -> dict:
             _expire(con, now)
             con.execute("UPDATE binance_orders SET status='replaced' "
                         "WHERE status='pending' AND user=?", (user,))
-            # Pending amounts, plus expired/replaced ones still inside the late
-            # grace: a late payment must not match a newer order's amount.
+            # Every amount still inside the late grace, whatever its status: a
+            # late or duplicate payment must not match a newer order's amount.
             taken = {r[0] for r in con.execute(
-                "SELECT units FROM binance_orders WHERE status IN "
-                "('pending','expired','replaced') AND expires>?", (now - LATE_GRACE,))}
+                "SELECT units FROM binance_orders WHERE expires>?", (now - LATE_GRACE,))}
             for _ in range(200):
                 units = units_base + randint(1, 99) * 10_000
                 if units not in taken:

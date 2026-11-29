@@ -57,6 +57,33 @@ WARP also logs at DEBUG level, and the journal has no size cap; it was 3.9 GB on
 - **Journal cap:** `deploy/journald-size.conf` → `/etc/systemd/journald.conf.d/50-size.conf` (500M, keep 2G free). On 2026-11-21 the journal was trimmed from 3.8 GB to 0.5 GB after archiving the bot's own logs, including 1,920 YT_EVENT records from 2026-07-13 onwards, to `/var/log/mediabot-archive/bot-journal-until-20261121.txt.gz`.
 - **Kernel:** rebooted into 7.0.0-1016-oracle on 2026-11-21. Everything came back unaided: the bot, WARP (with limits and filters), the egress chain, zswap, the guard timer, the Docker containers and the Funnel. Snapshots of what was running before the reboot are in `/var/log/mediabot-archive/pre-reboot-*.txt`.
 
+## Download allowance and Stars packs
+
+- Every user gets `FREE_DOWNLOADS` (100) lifetime downloads, counted together across DMs, inline and groups. After that they buy packs (`DOWNLOAD_PACKS`, default 100⭐ = 100 and 10000⭐ = 10000) through `/premium` or `/buy`.
+- Channels are free, capped at `CHAT_DAILY_DOWNLOADS` (10) a day, which resets at 00:00 UTC. The same applies to a group's anonymous admins, who post as the group. Chats buy nothing. (A lifetime allowance per chat was a loophole, since making a new channel costs nothing.)
+- The allowance check counts the account's downloads already in progress, so pasting many links at once can't run past the limit.
+- Owner commands (`ADMIN_IDS` only):
+  - `/approvefree <id>` makes an account lifetime free and stops counting it; for a chat, it also lifts the daily cap. The id may be a user or a negative channel/group id, or you can reply to the person's message instead. With no argument, it lists the approved ids (in a private chat only).
+  - `/revokefree <id>` puts the account back on its allowance.
+  - `/refund <payer id>` refunds the payer's latest pack and takes those downloads back.
+- The ledger is `data/quota.sqlite3`. It is never evicted, so back it up together with `data/`. To inspect it (read-only):
+  `sudo -u mediabot python3 -c "import sqlite3; c=sqlite3.connect('file:/opt/all-media-downloader/data/quota.sqlite3?mode=ro', uri=True); print(c.execute('select * from accounts order by used desc limit 20').fetchall()); print(c.execute('select account_id,payer_id,stars,downloads,refunded,datetime(ts,\"unixepoch\") from charges').fetchall())"`
+- `PAYWALL_ENABLED=0` keeps counting but blocks nobody, as an emergency switch.
+
+## Binance Pay
+
+An optional second way to buy packs: the buyer sends an exact USDT amount (a unique 0.0001-0.0499 suffix identifies the order; 499 amounts per pack, each held while its order is open plus the 24 h late grace) to the owner's personal Binance Pay ID; the bot polls the Pay history and credits the pack. Enabled only when all three required variables are set; otherwise there is no button, no job and no HTTP.
+
+- Required env: `BINANCE_PAY_ID`, `BINANCE_API_KEY`, `BINANCE_API_SECRET`. Optional: `BINANCE_PACKS` (`downloads:usdt,...`, only packs also sold for Stars), `BINANCE_ORDER_TTL_MIN` (default 20), `BINANCE_POLL_SECONDS` (default 45, minimum 30).
+- Create a **read-only** API key (no trading, no withdrawals) restricted to the VPS egress IP whitelist. Keep key and secret only in the service environment file, never in the repo.
+- Before go-live, make one small real transfer from another Binance account and confirm the pack is credited and the admin DM arrives.
+- Polling runs only while an order could still be paid and relies on a 5-minute re-scan overlap, so a restart or short outage does not lose payments (crediting is idempotent per transaction).
+- Payments that cannot be matched safely (wrong amount, late, duplicate, non-USDT) are DMed to `ADMIN_IDS` with the transaction id and reason. Credit one with `/binanceok <transactionId> <user id> [downloads]`; without a count it credits the matched order's pack, else the pack whose price the amount covers (base to base + 0.0499 USDT), else it asks for the count.
+- Refunds are manual: `/refund <payer id>` takes the downloads back but never calls Telegram; send the USDT back yourself in Binance.
+- On first enable only transfers made after the first poll (plus the 5-minute overlap) are seen; the owner's unrelated past personal transfers are not replayed. After an idle spell polling resumes from the oldest still-payable order, not the old cursor. If every amount of a pack is reserved, buyers are told to try again and admins get one alert per hour per pack. Each user may hold 5 orders per 24 h (tapping the same pack again returns the same amount). `/binancepending` lists payments waiting for `/binanceok`.
+- Telegram asks bots selling digital goods to use Stars; offering another payment method is the owner's risk.
+- Risk: receiving personal C2C payments for goods can lead Binance to freeze or review the account. Keep volumes modest and be ready to answer compliance questions.
+
 ## Useful inspection commands
 
 ```bash

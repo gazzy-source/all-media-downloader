@@ -141,7 +141,12 @@ def _detect_via_ytdlp(url: str) -> str:
         opts.pop("progress_hooks", None)
         # Don't need format selection for type probe
         opts.pop("format", None)
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        # Bounded as a whole: socket_timeout only limits one read, so a server
+        # dripping bytes held a shared executor thread indefinitely.
+        # libcurl (impersonation) bypasses the socket deadline, so no
+        # impersonation for a mere type probe.
+        opts.pop("impersonate", None)
+        with deadline(30), yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
             logger.info("probe empty → image: %s", redact.url(url))
@@ -214,6 +219,13 @@ def _fetch_html(url: str) -> str:
             },
         )
         with deadline(20), urlopen(req, timeout=15) as resp:  # total, not per read
+            headers = getattr(resp, "headers", None)
+            ctype = headers.get("Content-Type") if headers is not None else None
+            ctype = ctype.lower() if isinstance(ctype, str) else ""
+            if ctype and not any(t in ctype for t in ("html", "xml", "text/plain")):
+                # An image or video, not a page: reading 1.5 MB of it as text
+                # (and caching ~3 MB of decoded string for 10 min) helps nobody.
+                return ""
             data = resp.read(1_500_000)
         return data.decode("utf-8", "replace")
     except Exception as e:

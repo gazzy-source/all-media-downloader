@@ -219,8 +219,8 @@ async def test_timeout_after_the_file_was_sent_is_not_resent(tg, tmp_path, monke
     f, _, res = _video(tmp_path, size=10_000)
     tg.script["sendVideo"] = ["readtimeout", "ok"]
     monkeypatch.setattr(hd, "_sleep", _nosleep)
-    with pytest.raises(TimedOut):
-        await hd._send_media(tg.ctx, 1, f, res, "cap", attempts=3)
+    sent = await hd._send_media(tg.ctx, 1, f, res, "cap", attempts=3)
+    assert sent is hd._DELIVERED_UNCONFIRMED, "delivered-unconfirmed, not 'upload failed'"
     assert len(tg.uploads("sendVideo")) == 1
     assert hd.upload_gate.running_uploads == hd.upload_gate.in_flight_bytes == 0
 

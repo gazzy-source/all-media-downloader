@@ -256,17 +256,9 @@ def _finish_cover(state: dict, work_dir: Path) -> Path | None:
     return _telegram_cover(work_dir)
 
 
-from bot.utils.deadline import (  # noqa: E402
-    install_curl_guard,
-    install_ffmpeg_guard,
-    install_fragment_guard,
-    install_socks_guard,
-)
+from bot.utils.deadline import install_network_guards  # noqa: E402
 
-install_socks_guard()
-install_fragment_guard()
-install_curl_guard()
-install_ffmpeg_guard()
+install_network_guards()
 
 
 def _local_services() -> frozenset:
@@ -850,9 +842,13 @@ def _base_opts(
         # ffmpeg downloads (live/delegated HLS, DASH, RTMP): give up on 30 s
         # of silence. The wall clock (deadline.install_ffmpeg_guard) bounds a
         # stream that keeps sending.
-        # -fs: the byte cap, which progress hooks can't apply to ffmpeg.
-        "external_downloader_args": {"ffmpeg_i": ["-rw_timeout", "30000000"],
-                                     "ffmpeg_o": ["-fs", str(DOWNLOAD_MAX_BYTES)]},
+        # -fs: the byte cap, which progress hooks can't apply to ffmpeg. Kept
+        # above the send limit, so a file it cuts short is always refused as
+        # too big, never delivered as if complete.
+        "external_downloader_args": {
+            "ffmpeg_i": ["-rw_timeout", "30000000"],
+            "ffmpeg_o": ["-fs", str(max(DOWNLOAD_MAX_BYTES, MAX_FILE_SIZE_BYTES + (1 << 20)))],
+        },
         "buffersize": 1024 * 256,
         # NOTE: http_chunk_size is NOT set globally. It makes yt-dlp fetch via
         # 10 MB Range requests, which breaks fragmented HLS/DASH downloads — the

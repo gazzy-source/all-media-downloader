@@ -155,12 +155,19 @@ def check_destination(address):
     return (str(addrs[0]), port, *address[2:])
 
 
-def install_socks_guard() -> None:
+def install_socks_guard(socks=None) -> bool:
     """Idempotent: check the real destination in yt-dlp's SOCKS connect/connect_ex."""
-    try:
-        from yt_dlp.socks import sockssocket
-    except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
-        return
+    if socks is None:
+        try:
+            from yt_dlp import socks
+        except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
+            logger.warning("yt-dlp socks module not found: SOCKS destinations are unchecked")
+            return False
+    sockssocket = getattr(socks, "sockssocket", None)
+    if sockssocket is None or any(getattr(sockssocket, n, None) is None
+                                  for n in ("connect", "connect_ex")):
+        logger.warning("yt-dlp sockssocket changed: SOCKS destinations are unchecked")
+        return False
     for name in ("connect", "connect_ex"):
         orig = getattr(sockssocket, name)
         if getattr(orig, "_dest_guard", False):
@@ -172,6 +179,7 @@ def install_socks_guard() -> None:
         guarded._dest_guard = True
         guarded.__name__ = name
         setattr(sockssocket, name, guarded)
+    return True
 
 
 def _guarded(orig):
@@ -210,31 +218,33 @@ class _InheritingPool(concurrent.futures.ThreadPoolExecutor):
         return super().submit(run)
 
 
-def install_fragment_guard() -> None:
+def install_fragment_guard(fragment=None) -> bool:
     """
     Idempotent: yt-dlp's HLS/DASH fragment workers (concurrent_fragment_downloads)
     are new threads with no thread-locals, so a public manifest listing
     private segments was fetched unchecked and with no deadline. Only the
     fragment downloader's pools inherit; every other thread is untouched.
     """
-    try:
-        from yt_dlp.downloader import fragment
-    except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
-        logger.warning("yt-dlp fragment module not found: fragment threads are unguarded")
-        return
+    if fragment is None:
+        try:
+            from yt_dlp.downloader import fragment
+        except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
+            logger.warning("yt-dlp fragment module not found: fragment threads are unguarded")
+            return False
     current = getattr(fragment, "concurrent", None)
     if getattr(current, "_deadline_guard", False):
-        return
+        return True
     if getattr(getattr(current, "futures", None), "ThreadPoolExecutor", None) is None:
         logger.warning("yt-dlp fragment module changed: fragment threads are unguarded")
-        return
-    futures = types.SimpleNamespace(**{k: getattr(concurrent.futures, k)
-                                       for k in dir(concurrent.futures) if not k.startswith("__")})
-    futures.ThreadPoolExecutor = _InheritingPool
+        return False
+    # Only the names fragment.py uses (a canary test checks the list).
+    futures = types.SimpleNamespace(ThreadPoolExecutor=_InheritingPool,
+                                    TimeoutError=concurrent.futures.TimeoutError)
     fragment.concurrent = types.SimpleNamespace(futures=futures, _deadline_guard=True)
+    return True
 
 
-def install_curl_guard() -> None:
+def install_curl_guard(cr=None) -> bool:
     """
     Idempotent. libcurl (yt-dlp's impersonation backend) does its own DNS,
     connects and redirects, and a streamed transfer has only a 1 byte/s
@@ -243,14 +253,25 @@ def install_curl_guard() -> None:
     total timeout; within public_only, a response from a private address is
     refused before its body is used.
     """
+    if cr is None:
+        try:
+            from curl_cffi import requests as cr
+        except Exception:  # noqa: BLE001 - curl_cffi absent: yt-dlp uses Python sockets
+            logger.warning("curl_cffi not importable: curl guard off")
+            return False
     try:
-        from curl_cffi import requests as cr
         from curl_cffi.const import CurlOpt
-    except Exception:  # noqa: BLE001 - curl_cffi absent: yt-dlp uses Python sockets
-        return
-    orig = cr.Session.request
+        timeout_opt = CurlOpt.TIMEOUT_MS
+    except Exception:  # noqa: BLE001
+        timeout_opt = None
+    session = getattr(cr, "Session", None)
+    orig = getattr(session, "request", None)
+    error = getattr(cr, "RequestsError", None)
+    if orig is None or error is None or timeout_opt is None:
+        logger.warning("curl_cffi layout changed: curl requests are unbounded and unchecked")
+        return False
     if getattr(orig, "_deadline_guard", False):
-        return
+        return True
 
     def request(self, *args, **kwargs):
         left = remaining()
@@ -258,7 +279,7 @@ def install_curl_guard() -> None:
             check()
             # Copied into the streaming handle (duphandle); a non-stream
             # request sets its own, shorter TIMEOUT_MS.
-            self.curl.setopt(CurlOpt.TIMEOUT_MS, max(1000, int(left * 1000)))
+            self.curl.setopt(timeout_opt, max(1000, int(left * 1000)))
         rsp = orig(self, *args, **kwargs)
         if getattr(_local, "public", None) is not None:
             ip = getattr(rsp, "primary_ip", "") or ""
@@ -270,15 +291,16 @@ def install_curl_guard() -> None:
                         rsp.close()
                     except Exception:  # noqa: BLE001
                         pass
-                    raise cr.RequestsError(f"refused: {e}") from None
+                    raise error(f"refused: {e}") from None
         return rsp
 
     request._deadline_guard = True
     request.__name__ = "request"
-    cr.Session.request = request
+    session.request = request
+    return True
 
 
-def install_ffmpeg_guard() -> None:
+def install_ffmpeg_guard(external=None) -> bool:
     """
     Idempotent: yt-dlp waits for an ffmpeg download (live or delegated HLS,
     DASH, RTMP) with a bare proc.wait(), and ffmpeg reports no progress until
@@ -286,14 +308,18 @@ def install_ffmpeg_guard() -> None:
     Within a deadline the wait polls it; when it is up, ffmpeg is killed and
     DeadlineExceeded propagates (yt-dlp's own handler then cleans up).
     """
-    try:
-        from yt_dlp.downloader import external
-    except Exception:  # noqa: BLE001
-        logger.warning("yt-dlp external downloader not found: ffmpeg downloads are unbounded")
-        return
-    base = external.Popen
+    if external is None:
+        try:
+            from yt_dlp.downloader import external
+        except Exception:  # noqa: BLE001
+            logger.warning("yt-dlp external downloader not found: ffmpeg downloads are unbounded")
+            return False
+    base = getattr(external, "Popen", None)
+    if not isinstance(base, type) or not issubclass(base, subprocess.Popen):
+        logger.warning("yt-dlp external downloader changed: ffmpeg downloads are unbounded")
+        return False
     if getattr(base, "_deadline_guard", False):
-        return
+        return True
 
     class GuardedPopen(base):
         _deadline_guard = True
@@ -315,6 +341,22 @@ def install_ffmpeg_guard() -> None:
                         raise
 
     external.Popen = GuardedPopen
+    return True
+
+
+def install_network_guards() -> dict[str, bool]:
+    """Install every guard that still fits the libraries; log one line saying which are on."""
+    state = {}
+    for name, fn in (("socks", install_socks_guard), ("curl", install_curl_guard),
+                     ("fragments", install_fragment_guard), ("ffmpeg", install_ffmpeg_guard)):
+        try:
+            state[name] = bool(fn())
+        except Exception:  # noqa: BLE001 - never block startup: the firewall still applies
+            logger.exception("installing the %s guard failed", name)
+            state[name] = False
+    shown = " ".join(f"{k}={'on' if v else 'off'}" for k, v in state.items())
+    logger.info("network guards: %s", shown)
+    return state
 
 
 def install() -> None:

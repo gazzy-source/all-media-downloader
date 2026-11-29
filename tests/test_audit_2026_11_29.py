@@ -761,3 +761,60 @@ class TestFailedReadIsNotPersisted:
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert "old" in saved and new in saved
         assert url_tokens.get_url("old", 42) == "https://a"
+
+
+# M1 -------------------------------- one account can't fill the shared queue
+class TestPerAccountCaps:
+    async def test_one_owner_cannot_fill_the_waiting_list(self):
+        from bot.services import dl_queue
+
+        q = dl_queue.DownloadQueue(slots=1, max_waiting=40, max_waiting_per_owner=3)
+        gate = asyncio.Event()
+
+        async def busy():
+            await gate.wait()
+
+        running = asyncio.ensure_future(q.run(busy, owner=1))
+        mine = [asyncio.ensure_future(q.run(busy, owner=1)) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        with pytest.raises(dl_queue.QueueFull):
+            await q.run(busy, owner=1)
+        other = asyncio.ensure_future(q.run(busy, owner=2))  # someone else still queues
+        await asyncio.sleep(0.05)
+        assert q.waiting == 4 and not other.done()
+        gate.set()
+        await asyncio.gather(running, *mine, other)
+
+    def test_a_five_link_post_fits_the_default_cap(self):
+        from bot.services import dl_queue
+
+        assert dl_queue.DownloadQueue(slots=1).max_waiting_per_owner >= 5
+
+    async def test_concurrent_analyses_are_capped_per_account(self, fx, monkeypatch):
+        import bot.handlers.download as hd
+
+        gate = asyncio.Event()
+        started = []
+
+        async def slow_extract(url):
+            started.append(url)
+            await gate.wait()
+            raise RuntimeError("done")
+
+        async def public(*a, **k):
+            return False
+
+        refunds = []
+        monkeypatch.setattr(hd.download_manager, "extract_info", slow_extract)
+        monkeypatch.setattr(hd, "_refuse_private_url", public)
+        monkeypatch.setattr(hd.rate_limiter, "allow", lambda uid: (True, 0))
+        monkeypatch.setattr(hd.rate_limiter, "refund", lambda uid: refunds.append(uid))
+        monkeypatch.setattr(hd, "MAX_ANALYSES_PER_USER", 2, raising=False)
+        tasks = [asyncio.ensure_future(hd.start_url_flow(fx.update(fx.msg(f"https://youtu.be/{i}")),
+                                                          fx.ctx, f"https://youtu.be/{i}"))
+                 for i in range(3)]
+        await asyncio.sleep(0.1)
+        assert len(started) == 2, "the third link waits for none of the pool"
+        gate.set()
+        await asyncio.gather(*tasks)
+        assert refunds.count(42) >= 1

@@ -23,6 +23,7 @@ from bot.config import (
     CHANNEL_REPLACE_LINK,
     DM_FAST_AUTO,
     EXTRACT_TIMEOUT,
+    MAX_ANALYSES_PER_USER,
     MAX_FILE_SIZE_BYTES,
     QUALITY_MAP,
 )
@@ -138,6 +139,16 @@ def _actor_id(update: Update) -> int | None:
 # refusal, not five).
 _QUOTA_NOTICE_EVERY = {"channel": 6 * 3600.0, "private": 10.0}
 _QUOTA_NOTICE_DEFAULT = 600.0
+# Links each account has in "Reading link…" right now (MAX_ANALYSES_PER_USER).
+_ANALYSING: dict[int, int] = {}
+
+
+def _analysis_done(actor: int) -> None:
+    n = _ANALYSING.get(actor, 0) - 1
+    if n > 0:
+        _ANALYSING[actor] = n
+    else:
+        _ANALYSING.pop(actor, None)
 _last_quota_notice: dict[tuple[int, int], float] = {}
 
 
@@ -714,8 +725,22 @@ async def start_url_flow(
     if await _refuse_private_url(msg, url):
         return
 
+    if actor not in ADMIN_IDS and _ANALYSING.get(actor, 0) >= MAX_ANALYSES_PER_USER:
+        # Timeouts and failures refund the hourly hit, so without a cap one
+        # account could keep the shared metadata pool busy for free.
+        rate_limiter.refund(actor)
+        await msg.reply_text(
+            "⏳ Still reading your other links. Send this one when they're done.",
+            reply_markup=main_reply_keyboard(),
+        )
+        return
+    _ANALYSING[actor] = _ANALYSING.get(actor, 0) + 1
     telemetry_id = new_job_id() if "youtube" in platform_from_url(url).lower() else ""
-    status = await msg.reply_text("🔍 <b>Reading link…</b>", parse_mode=ParseMode.HTML)
+    try:
+        status = await msg.reply_text("🔍 <b>Reading link…</b>", parse_mode=ParseMode.HTML)
+    except BaseException:
+        _analysis_done(actor)
+        raise
     # Analysis can take tens of seconds on a slow platform. A restart in
     # that window used to leave this message frozen on Analyzing forever,
     # since only the download phase was registered for rescue.
@@ -794,6 +819,7 @@ async def start_url_flow(
         # Must stop on every path, or the ticker keeps overwriting whatever
         # the wizard (or the error branch) just wrote.
         heartbeat.cancel()
+        _analysis_done(actor)
         # Analysis is over on every path out of this block - success,
         # timeout or error. The download phase registers itself separately.
         inflight_remove(chat.id, status.message_id)

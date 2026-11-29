@@ -28,22 +28,44 @@ _store: dict[str, tuple[str, int, float]] | None = None
 _lock = Lock()
 _write_lock = Lock()  # one writer; never held together with _lock's callers waiting
 _dirty = False
+# The file could not be read: new tokens work in memory, but nothing is
+# written until a later flush() reads it and merges, or a failed first read
+# would replace every saved button with this session's few.
+_unread = False
+
+
+def _read_file() -> dict[str, tuple[str, int, float]]:
+    """The saved tokens still valid. Raises OSError / ValueError."""
+    out: dict[str, tuple[str, int, float]] = {}
+    try:
+        raw = json.loads(_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return out
+    now = time.time()
+    for k, v in (raw or {}).items():
+        if isinstance(v, list) and len(v) == 3 and v[2] > now:
+            out[str(k)] = (str(v[0]), int(v[1]), float(v[2]))
+    return out
 
 
 def _loaded() -> dict[str, tuple[str, int, float]]:
-    global _store
+    global _store, _unread
     if _store is None:
         _store = {}
         try:
-            raw = json.loads(_PATH.read_text(encoding="utf-8"))
-            now = time.time()
-            for k, v in (raw or {}).items():
-                if isinstance(v, list) and len(v) == 3 and v[2] > now:
-                    _store[str(k)] = (str(v[0]), int(v[1]), float(v[2]))
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError) as e:
-            logger.warning("url tokens not loaded (%s) — old buttons will say expired", e)
+            _store.update(_read_file())
+        except ValueError as e:
+            # Corrupt: kept aside for inspection, then a fresh file is fine.
+            aside = _PATH.with_name(f"{_PATH.name}.corrupt-{int(time.time())}")
+            logger.warning("url tokens corrupt (%s); moved to %s", e, aside.name)
+            try:
+                os.replace(_PATH, aside)
+            except OSError:
+                _unread = True
+        except OSError as e:
+            logger.warning("url tokens not loaded (%s) — old buttons say expired until "
+                           "the file can be read; not overwriting it", e)
+            _unread = True
     return _store
 
 
@@ -77,11 +99,23 @@ def put_url(url: str, user_id: int) -> str:
 
 def flush() -> None:
     """Write new tokens to disk (every 30s from a worker thread, and at stop)."""
-    global _dirty
+    global _dirty, _unread
     # Snapshot under _lock, write outside it: every keyboard render takes
     # _lock on the event loop, and a slow disk (swap thrash) used to freeze
     # the whole bot for the length of the write.
     with _write_lock:
+        if _unread:
+            try:
+                saved = _read_file()  # this runs off the event loop
+            except (OSError, ValueError) as e:
+                logger.warning("url tokens still unreadable (%s); not saving", e)
+                return
+            with _lock:
+                store = _loaded()
+                for k, v in saved.items():
+                    store.setdefault(k, v)
+                _unread = False
+                _dirty = True
         with _lock:
             if not _dirty:
                 return
@@ -108,5 +142,5 @@ def get_url(token: str, user_id: int | None = None) -> str | None:
 
 
 def _reset_for_tests(path) -> None:
-    global _PATH, _store
-    _PATH, _store = path, None
+    global _PATH, _store, _unread, _dirty
+    _PATH, _store, _unread, _dirty = path, None, False, False

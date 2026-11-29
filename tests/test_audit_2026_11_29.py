@@ -640,3 +640,124 @@ class TestWizardForumTopic:
         msg.is_topic_message, msg.message_thread_id = True, 77
         await hd.start_url_flow(fx.update(msg), fx.ctx, "https://youtu.be/x")
         assert sessions.get_for_user(42).thread_id == 77
+
+
+# B8 ----------------------------------------- blocking disk work off the loop
+class TestDiskWorkOffTheLoop:
+    async def test_temp_sweep_runs_on_the_housekeeping_thread(self, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+
+        import bot.main as main
+
+        where = []
+        monkeypatch.setattr(main, "_sweep_temp_files",
+                            lambda: (where.append(threading.current_thread()), 0)[1],
+                            raising=False)
+        await main.cleanup_job(SimpleNamespace())
+        assert where and where[0] is not threading.main_thread()
+
+    async def test_settings_tap_saves_off_the_loop(self, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import bot.handlers.start as st
+
+        where = []
+
+        def set_pref(uid, key, value):
+            where.append(threading.current_thread())
+            return True
+
+        monkeypatch.setattr(st.user_prefs, "set_pref", set_pref)
+        monkeypatch.setattr(st, "_settings_text", lambda uid: "s")
+        monkeypatch.setattr(st, "settings_keyboard", lambda prefs: None)
+        q = SimpleNamespace(data="pref:mode:video", edit_message_text=AsyncMock())
+        upd = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=42))
+        await st.handle_pref_callback(upd, SimpleNamespace())
+        assert where and where[0] is not threading.main_thread()
+
+    def test_inflight_count_needs_no_disk_read(self, tmp_path, monkeypatch):
+        from bot.services import inflight
+
+        monkeypatch.setattr(inflight, "_PATH", tmp_path / "inflight.json")
+        inflight.add(1, 2)
+        inflight.add(1, 3)
+        inflight.remove(1, 2)
+
+        def no_read():
+            raise AssertionError("read the file again")
+
+        monkeypatch.setattr(inflight, "_read", no_read)
+        assert inflight.count() == 1
+        inflight.add(1, 4)
+        assert inflight.count() == 2
+        import json
+        assert json.loads((tmp_path / "inflight.json").read_text()) == [
+            {"chat_id": 1, "message_id": 3}, {"chat_id": 1, "message_id": 4}]
+
+
+# B9 --------------------------- a failed first read never empties the file
+class TestFailedReadIsNotPersisted:
+    def test_inline_cache_unreadable_file_is_not_overwritten(self, tmp_path, monkeypatch):
+        import json
+        from pathlib import Path
+
+        from bot.services import inline_cache
+
+        path = tmp_path / "inline_cache.json"
+        path.write_text(json.dumps({"video|https://a": {"file_id": "F", "kind": "video",
+                                                         "t": 1.0}}), encoding="utf-8")
+        inline_cache._reset_for_tests(path)
+        real = Path.read_text
+
+        def flaky(self, *a, **k):
+            if self == path:
+                raise OSError(24, "Too many open files")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", flaky)
+        inline_cache.put("https://b", "video", file_id="G", kind="video")
+        inline_cache.flush()
+        monkeypatch.setattr(Path, "read_text", real)
+        assert "video|https://a" in json.loads(path.read_text(encoding="utf-8"))
+        inline_cache._reset_for_tests(path)
+        assert inline_cache.get("https://a", "video")["file_id"] == "F", "read again later"
+
+    def test_inline_cache_corrupt_file_is_moved_aside(self, tmp_path):
+        from bot.services import inline_cache
+
+        path = tmp_path / "inline_cache.json"
+        path.write_text("{ not json", encoding="utf-8")
+        inline_cache._reset_for_tests(path)
+        assert inline_cache.get("https://a", "video") is None
+        assert list(tmp_path.glob("inline_cache.json.corrupt-*")), "kept for inspection"
+
+    def test_url_tokens_unreadable_file_is_not_overwritten(self, tmp_path, monkeypatch):
+        import json
+        import time
+        from pathlib import Path
+
+        from bot.services import url_tokens
+
+        path = tmp_path / "url_tokens.json"
+        path.write_text(json.dumps({"old": ["https://a", 42, time.time() + 3600]}),
+                        encoding="utf-8")
+        url_tokens._reset_for_tests(path)
+        real = Path.read_text
+
+        def flaky(self, *a, **k):
+            if self == path:
+                raise OSError(13, "Permission denied")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", flaky)
+        new = url_tokens.put_url("https://b", 42)
+        url_tokens.flush()
+        assert "old" in json.loads(real(path, encoding="utf-8")), "not overwritten"
+        monkeypatch.setattr(Path, "read_text", real)
+        url_tokens.flush()  # readable again: merged, then saved
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert "old" in saved and new in saved
+        assert url_tokens.get_url("old", 42) == "https://a"

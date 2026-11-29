@@ -106,14 +106,31 @@ def _key(url: str, mode: str) -> str:
 
 
 def _load() -> dict[str, dict[str, Any]]:
+    """
+    A read that fails must never become an empty file on the next save (up to
+    3000 file_ids and the placeholder ids): a corrupt file is moved aside, and
+    an unreadable one (EMFILE, EACCES, EIO) is not cached, so nothing is
+    written until a later call reads it (as user_prefs does).
+    """
     global _data
     if _data is None:
         try:
-            _data = json.loads(_PATH.read_text(encoding="utf-8"))
-            if not isinstance(_data, dict):
-                _data = {}
-        except (OSError, ValueError):
+            raw = json.loads(_PATH.read_text(encoding="utf-8"))
+            _data = raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
             _data = {}
+        except ValueError:
+            aside = _PATH.with_name(f"{_PATH.name}.corrupt-{int(time.time())}")
+            logger.error("inline cache is corrupt; moved to %s, starting empty", aside.name)
+            try:
+                os.replace(_PATH, aside)
+            except OSError:
+                logger.exception("could not move the corrupt inline cache aside")
+                return {}  # not cached: nothing overwrites it meanwhile
+            _data = {}
+        except OSError:
+            logger.exception("could not read the inline cache; not caching")
+            return {}
     return _data
 
 

@@ -100,52 +100,58 @@ def _check_address(address) -> None:
         raise PrivateAddressRefused(str(e)) from None
 
 
-def check_destination(address) -> None:
+def check_destination(address):
     """
     The FINAL destination of a proxied connection (yt-dlp's SOCKS socket):
     the plain connect only sees the proxy, which is allowed, so a redirect to
     a private address through the proxy went unchecked. A host name is
-    resolved here and every address must be public.
+    resolved here, every address must be public, and the checked IP literal
+    is returned so the proxy cannot re-resolve the name (DNS rebinding).
+    Fails closed: a guarded thread never sends an unchecked name.
     """
     allowed = getattr(_local, "public", None)
     if allowed is None or not isinstance(address, tuple) or len(address) < 2:
-        return
+        return address
     host, port = str(address[0]), address[1]
     from bot.utils.safe_fetch import UnsafeURLError, _require_global
 
-    try:
-        import ipaddress
+    import ipaddress
 
+    try:
         ipaddress.ip_address(host.split("%")[0])
         addrs = [host]
     except ValueError:
         try:
             addrs = [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
-        except OSError:
-            return  # unresolvable here; the proxy fails it too
+        except OSError as e:
+            raise PrivateAddressRefused(f"{host}: does not resolve ({e})") from None
+        if not addrs:
+            raise PrivateAddressRefused(f"{host}: no addresses")
     try:
         for a in addrs:
             _require_global(str(a), host)
     except UnsafeURLError as e:
         raise PrivateAddressRefused(str(e)) from None
+    return (str(addrs[0]), port, *address[2:])
 
 
 def install_socks_guard() -> None:
-    """Idempotent: check the real destination in yt-dlp's SOCKS connect."""
+    """Idempotent: check the real destination in yt-dlp's SOCKS connect/connect_ex."""
     try:
         from yt_dlp.socks import sockssocket
     except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
         return
-    orig = sockssocket.connect
-    if getattr(orig, "_dest_guard", False):
-        return
+    for name in ("connect", "connect_ex"):
+        orig = getattr(sockssocket, name)
+        if getattr(orig, "_dest_guard", False):
+            continue
 
-    def connect(self, address):
-        check_destination(address)
-        return orig(self, address)
+        def guarded(self, address, _orig=orig):
+            return _orig(self, check_destination(address))
 
-    connect._dest_guard = True
-    sockssocket.connect = connect
+        guarded._dest_guard = True
+        guarded.__name__ = name
+        setattr(sockssocket, name, guarded)
 
 
 def _guarded(orig):

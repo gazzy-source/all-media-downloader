@@ -291,7 +291,10 @@ class TestUnconfirmedCachedSendKeepsLink:
         monkeypatch.setattr(hd, "_try_delete", spy_delete)
         fx.chat.type = "channel"
         msg = fx.msg("https://youtu.be/x")
-        assert await hd.auto_download_flow(fx.update(msg), fx.ctx, "https://youtu.be/x") is True
+        # Counted, but not True: a multi-link post is only deleted on all-True
+        # (audit 2026-11-29 B5).
+        assert await hd.auto_download_flow(fx.update(msg), fx.ctx,
+                                           "https://youtu.be/x") == hd._UNCONFIRMED
         assert deleted == [], "unconfirmed delivery must not delete the link post"
 
         async def confirmed(*a, **k):

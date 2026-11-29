@@ -31,9 +31,9 @@ from pathlib import Path
 SERVICE = "all-media-downloader"
 APP = Path(__file__).resolve().parent.parent
 # Bind where Kuma can reach it and nothing else can; e.g. HEALTH_BIND=172.18.0.1
-# (the docker bridge Kuma uses) or 127.0.0.1. Defaults to all interfaces only
-# for compatibility — the host firewall must then keep 9123 closed.
-HOST = os.getenv("HEALTH_BIND", "0.0.0.0")
+# (the docker bridge Kuma uses; deploy/harden_server.sh sets it in the unit).
+# Loopback by default: a fresh install must not expose 9123 on every interface.
+HOST = os.getenv("HEALTH_BIND", "127.0.0.1")
 PORT = int(os.getenv("HEALTH_PORT", "9123"))
 HEARTBEAT_MAX_AGE = 120
 MIN_FREE_BYTES = 1 << 30  # 1 GB

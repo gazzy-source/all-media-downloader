@@ -20,7 +20,12 @@ import time
 from collections import Counter
 from typing import Any, Awaitable, Callable
 
-from bot.config import MAX_CONCURRENT_DOWNLOADS, QUEUE_MAX_WAITING
+from bot.config import (
+    ADMIN_IDS,
+    MAX_CONCURRENT_DOWNLOADS,
+    QUEUE_MAX_WAITING,
+    QUEUE_MAX_WAITING_PER_USER,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +37,8 @@ PRIORITY_AGING_S = 60.0
 
 
 QUEUE_FULL_TEXT = "The bot is very busy right now. Please try again in a minute."
+OWNER_QUEUE_FULL_TEXT = ("You already have several downloads waiting. "
+                         "Send more when they're done.")
 
 
 class QueueFull(RuntimeError):
@@ -42,15 +49,19 @@ class QueueFull(RuntimeError):
     answered within 10 s.
     """
 
-    def __init__(self) -> None:
-        super().__init__(QUEUE_FULL_TEXT)
+    def __init__(self, text: str = QUEUE_FULL_TEXT) -> None:
+        super().__init__(text)
 
 
 class DownloadQueue:
     def __init__(self, slots: int, per_user: int = PER_USER,
-                 max_waiting: int = QUEUE_MAX_WAITING) -> None:
+                 max_waiting: int = QUEUE_MAX_WAITING,
+                 max_waiting_per_owner: int = QUEUE_MAX_WAITING_PER_USER) -> None:
         self.slots = max(1, slots)
         self.max_waiting = max(1, max_waiting)
+        # One owner's share of the waiting list: without it a single account
+        # filled all of it, and every other user got QueueFull.
+        self.max_waiting_per_owner = max(1, max_waiting_per_owner)
         self.per_user = max(1, per_user)
         self.running = 0
         self._running_by: Counter = Counter()
@@ -109,6 +120,9 @@ class DownloadQueue:
     ) -> Any:
         if len(self._waiting) >= self.max_waiting:
             raise QueueFull
+        if owner is not None and owner not in ADMIN_IDS and sum(
+                1 for e in self._waiting if e[2] == owner) >= self.max_waiting_per_owner:
+            raise QueueFull(OWNER_QUEUE_FULL_TEXT)
         entry = (0 if priority else 1, next(self._tickets), owner, time.monotonic())
         self._waiting.append(entry)
         self._wake()  # positions behind a priority job just moved

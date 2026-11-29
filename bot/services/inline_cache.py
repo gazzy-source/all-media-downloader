@@ -106,14 +106,32 @@ def _key(url: str, mode: str) -> str:
 
 
 def _load() -> dict[str, dict[str, Any]]:
-    global _data
+    """
+    A read that fails must never become an empty file on the next save (up to
+    3000 file_ids and the placeholder ids): a corrupt file is moved aside, and
+    an unreadable one (EMFILE, EACCES, EIO) leaves an in-memory cache that is
+    not written until the file can be read again and merged (_write_now), so
+    placeholders and pending cards still work meanwhile.
+    """
+    global _data, _unread
     if _data is None:
         try:
-            _data = json.loads(_PATH.read_text(encoding="utf-8"))
-            if not isinstance(_data, dict):
-                _data = {}
-        except (OSError, ValueError):
+            raw = json.loads(_PATH.read_text(encoding="utf-8"))
+            _data = raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
             _data = {}
+        except ValueError:
+            aside = _PATH.with_name(f"{_PATH.name}.corrupt-{int(time.time())}")
+            logger.error("inline cache is corrupt; moved to %s, starting empty", aside.name)
+            try:
+                os.replace(_PATH, aside)
+            except OSError:
+                logger.exception("could not move the corrupt inline cache aside")
+                return {}  # not cached: nothing overwrites it meanwhile
+            _data = {}
+        except OSError:
+            logger.exception("could not read the inline cache; not saving it until it can be")
+            _data, _unread = {}, True
     return _data
 
 
@@ -126,10 +144,25 @@ _SAVE_DELAY = 0.2
 _dirty = threading.Event()
 _write_lock = threading.Lock()  # one writer at a time (thread vs flush at exit)
 _writer: threading.Thread | None = None
+_unread = False  # the file exists but could not be read: never overwrite it blind
 
 
 def _write_now() -> None:
     """Persist the current state. Caller holds _write_lock."""
+    global _unread
+    if _unread:
+        try:
+            saved = json.loads(_PATH.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            saved = {}
+        except (OSError, ValueError) as e:
+            logger.warning("inline cache still unreadable (%s); not saving", e)
+            return
+        with _lock:
+            if isinstance(saved, dict) and _data is not None:
+                for k, v in saved.items():
+                    _data.setdefault(k, v)
+            _unread = False
     with _lock:
         if _data is None:
             return
@@ -255,8 +288,9 @@ def put_meta(name: str, file_id: str) -> None:
 
 
 def _reset_for_tests(path: Path) -> None:
-    global _PATH, _data
+    global _PATH, _data, _unread
     flush()
     with _lock:
         _PATH = path
         _data = None
+        _unread = False

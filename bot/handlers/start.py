@@ -313,7 +313,8 @@ async def handle_pref_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if len(parts) != 3 or not update.effective_user:
         return
     uid = update.effective_user.id
-    if not user_prefs.set_pref(uid, parts[1], parts[2]):
+    # A thread: set_pref rewrites the whole file (up to 20k users) and fsyncs.
+    if not await asyncio.to_thread(user_prefs.set_pref, uid, parts[1], parts[2]):
         return
     try:
         await query.edit_message_text(

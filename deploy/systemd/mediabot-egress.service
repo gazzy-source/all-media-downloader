@@ -1,0 +1,15 @@
+[Unit]
+Description=Egress firewall for the All-Media bot user
+After=network-pre.target netfilter-persistent.service docker.service tailscaled.service
+Before=all-media-downloader.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The bot's service user and the host-local endpoints it may reach:
+#Environment=BOT_USER=mediabot
+#Environment="ALLOW_LOCAL=127.0.0.1:40000 127.0.0.1:4416"
+ExecStart=/usr/local/sbin/mediabot-egress
+
+[Install]
+WantedBy=multi-user.target

@@ -23,6 +23,7 @@ from bot.config import (
     CHANNEL_REPLACE_LINK,
     DM_FAST_AUTO,
     EXTRACT_TIMEOUT,
+    MAX_ANALYSES_PER_USER,
     MAX_FILE_SIZE_BYTES,
     QUALITY_MAP,
 )
@@ -54,6 +55,9 @@ from bot.services.session import DownloadSession, sessions
 from bot.services.yt_telemetry import classify_failure, emit, emit_terminal, new_job_id
 from bot.utils.safe_fetch import UnresolvableURLError, UnsafeURLError, check_public_url
 from bot.utils.helpers import (
+    BARE_URL_RE,
+    URL_RE,
+    _TRAILING,
     extract_urls,
     format_size,
     platform_from_url,
@@ -135,6 +139,16 @@ def _actor_id(update: Update) -> int | None:
 # refusal, not five).
 _QUOTA_NOTICE_EVERY = {"channel": 6 * 3600.0, "private": 10.0}
 _QUOTA_NOTICE_DEFAULT = 600.0
+# Links each account has in "Reading link…" right now (MAX_ANALYSES_PER_USER).
+_ANALYSING: dict[int, int] = {}
+
+
+def _analysis_done(actor: int) -> None:
+    n = _ANALYSING.get(actor, 0) - 1
+    if n > 0:
+        _ANALYSING[actor] = n
+    else:
+        _ANALYSING.pop(actor, None)
 _last_quota_notice: dict[tuple[int, int], float] = {}
 
 
@@ -267,7 +281,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         for u, out in zip(batch, outcomes):
             if isinstance(out, BaseException):
                 logger.error(
-                    "auto download for %s raised", u[:80], exc_info=out
+                    "auto download for %s raised", redact.url(u, 80), exc_info=out
                 )
         msg = update.effective_message
         chat = update.effective_chat
@@ -278,6 +292,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             and CHANNEL_REPLACE_LINK
             and _is_link_only_post(msg)
             and len(urls) == len(batch)  # links past the first 5 were never tried
+            # True only: an unconfirmed upload (_UNCONFIRMED) may never have
+            # arrived, and the channel must not lose both the link and the media.
             and all(out is True for out in outcomes)
         ):
             await _try_delete(context, chat.id, msg.message_id)
@@ -305,10 +321,17 @@ def _is_link_only_post(msg) -> bool:
         return False
     # Only links (and whitespace): "Great talks: url1 url2" is commentary that
     # would be lost, since the media goes up without a caption.
-    rest = text
-    for u in extract_urls(text, expand=False):
-        rest = rest.replace(u, "")
-    return not rest.strip(" \n\t,;|-•")
+    # Removed as written: extract_urls() rewrites links ("www." and bare
+    # domains gain https://, a trailing "." or "!" is trimmed), so taking ITS
+    # results out of the text left those behind and the post looked like
+    # commentary.
+    # Bare domains count only when there is no scheme link, exactly as
+    # extract_urls() reads them: "https://a youtube.com/b" downloads only a,
+    # so the bare one is text that deleting the post would lose.
+    rest = URL_RE.sub(" ", text)
+    if rest == text:
+        rest = BARE_URL_RE.sub(" ", text)
+    return not rest.strip(" \n\t,;|-•" + _TRAILING)
 
 
 async def auto_download_flow(
@@ -322,8 +345,10 @@ async def auto_download_flow(
     Group / channel / instant mode: download immediately at AUTO_QUALITY.
     No mode/quality wizard.
 
-    Returns True once the media was delivered. `replace_source=False` leaves
-    the channel's source post alone (the caller decides for a multi-link post).
+    Returns True once the media was delivered, _UNCONFIRMED when the upload
+    timed out after it was sent (counted, but it may never have arrived), else
+    False. `replace_source=False` leaves the channel's source post alone (the
+    caller decides for a multi-link post, and deletes it only on all-True).
     """
     chat = update.effective_chat
     msg = update.effective_message
@@ -420,7 +445,7 @@ async def auto_download_flow(
                 await _try_delete(context, chat.id, msg.message_id)
             record_download(actor, url, hit.get("title") or "", platform, mode, quality, True)
             emit_terminal(telemetry_id, "success", delivery="cached")
-            return True
+            return _UNCONFIRMED if sent is _DELIVERED_UNCONFIRMED else True
     emit(telemetry_id, "cache", outcome="miss", cache_hit="no", delivery="fresh_download")
 
     view = ProgressView()
@@ -537,6 +562,8 @@ async def auto_download_flow(
     path = result.primary
     size = result.file_size or path.stat().st_size
     delivered = False
+    unconfirmed = False
+    finished = False  # the status message got its final word (sent, too big, failed)
     ticker.cancel()
     view.sending(format_size(size))
     try:
@@ -601,6 +628,7 @@ async def auto_download_flow(
             )
             emit_terminal(telemetry_id, "failure", **{"class": "size_limit"})
             inflight_remove(chat.id, status.message_id)
+            finished = True
             return False
 
         if (
@@ -628,12 +656,13 @@ async def auto_download_flow(
             # must not turn a delivered file into an uncounted one.
             quota.count(actor)
             job.counted = True  # in "used" now: no longer also active
+            unconfirmed = sent is _DELIVERED_UNCONFIRMED
             _remember_upload(url, repeat, sent, result.title or "", result, mode, quality)
         record_download(
             actor, url, result.title or "", platform, mode, quality, True,
             file_size=size,
         )
-        delivered = True
+        delivered = finished = True
         emit_terminal(telemetry_id, "success", total_ms=int(view.elapsed() * 1000))
         try:
             await status.delete()
@@ -653,16 +682,19 @@ async def auto_download_flow(
             actor, url, result.title or "", platform, mode, quality, False,
             file_size=size, error=str(e),
         )
+        finished = True
         try:
             await status.edit_text(upload_failed_text(e), parse_mode=ParseMode.HTML)
         except TelegramError:
             pass
     finally:
         jobs.drop(job)
-        if not (job.cancelled and jobs.SHUTTING_DOWN):  # shutdown: restart says "Interrupted"
+        # Shutdown: the restart says "Interrupted" - but not over a file that
+        # was delivered, or a message that already says how it ended.
+        if finished or not (job.cancelled and jobs.SHUTTING_DOWN):
             inflight_remove(chat.id, status.message_id)
         download_manager.cleanup_result_files(result)
-    return delivered
+    return _UNCONFIRMED if delivered and unconfirmed else delivered
 
 
 async def start_url_flow(
@@ -698,8 +730,22 @@ async def start_url_flow(
     if await _refuse_private_url(msg, url):
         return
 
+    if actor not in ADMIN_IDS and _ANALYSING.get(actor, 0) >= MAX_ANALYSES_PER_USER:
+        # Timeouts and failures refund the hourly hit, so without a cap one
+        # account could keep the shared metadata pool busy for free.
+        rate_limiter.refund(actor)
+        await msg.reply_text(
+            "⏳ Still reading your other links. Send this one when they're done.",
+            reply_markup=main_reply_keyboard(),
+        )
+        return
+    _ANALYSING[actor] = _ANALYSING.get(actor, 0) + 1
     telemetry_id = new_job_id() if "youtube" in platform_from_url(url).lower() else ""
-    status = await msg.reply_text("🔍 <b>Reading link…</b>", parse_mode=ParseMode.HTML)
+    try:
+        status = await msg.reply_text("🔍 <b>Reading link…</b>", parse_mode=ParseMode.HTML)
+    except BaseException:
+        _analysis_done(actor)
+        raise
     # Analysis can take tens of seconds on a slow platform. A restart in
     # that window used to leave this message frozen on Analyzing forever,
     # since only the download phase was registered for rescue.
@@ -778,6 +824,7 @@ async def start_url_flow(
         # Must stop on every path, or the ticker keeps overwriting whatever
         # the wizard (or the error branch) just wrote.
         heartbeat.cancel()
+        _analysis_done(actor)
         # Analysis is over on every path out of this block - success,
         # timeout or error. The download phase registers itself separately.
         inflight_remove(chat.id, status.message_id)
@@ -799,6 +846,7 @@ async def start_url_flow(
         url=url,
         account=actor if actor != user.id else None,
         telemetry_id=telemetry_id,
+        thread_id=_thread_of(msg),
         title=info.title,
         platform=info.platform,
         duration=info.duration,
@@ -1290,6 +1338,9 @@ def _remember_upload(url: str, key: str | None, sent, title: str, result=None,
 
 
 _DELIVERED_UNCONFIRMED = object()
+# auto_download_flow's outcome for that case: truthy (it was counted), but not
+# True, so a multi-link channel post is not deleted for a file that may be lost.
+_UNCONFIRMED = "unconfirmed"
 
 
 async def _send_cached(context, chat_id: int, hit: dict, caption: str, reply_markup=None,
@@ -1451,6 +1502,9 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
     mode = session.mode or "video"
     quality = session.quality or "720"
     chat_id = session.chat_id
+    thread_id = session.thread_id
+    # Plain sends (errors, subtitles) land in the link's forum topic too.
+    in_topic = {"message_thread_id": thread_id} if thread_id else {}
 
     view = ProgressView()
     dm_head = _dm_header(session, mode, quality)
@@ -1533,7 +1587,7 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
                 context, chat_id, hit,
                 f"🎬 <b>{title}</b>\n⚡ Instant · All-Media Downloader",
                 reply_markup=after_download_keyboard(session.url, user_id=session.user_id),
-                url=session.url, key=repeat,
+                url=session.url, key=repeat, thread_id=thread_id,
             )
             if sent is not None:
                 quota.count(account)
@@ -1623,6 +1677,7 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
             f"❌ Download failed:\n{_esc(download_manager._friendly_error(str(e)))}",
             parse_mode=ParseMode.HTML,
             reply_markup=main_reply_keyboard(),
+            **in_topic,
         )
         return
 
@@ -1670,11 +1725,13 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
                 f"❌ <b>Download failed</b>\n\n{_esc(result.error or 'Unknown error')}",
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_reply_keyboard(),
+                **in_topic,
             )
         return
 
     path = result.primary
     size = result.file_size or path.stat().st_size
+    finished = False  # delivered, or the message says how it ended
 
     ticker.cancel()
     view.sending(format_size(size))
@@ -1723,7 +1780,9 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
                     too_big_text(size, advice),
                     parse_mode=ParseMode.HTML,
                     reply_markup=actions,
+                    **in_topic,
                 )
+            finished = True
             record_download(
                 session.user_id,
                 session.url,
@@ -1739,11 +1798,13 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
             # One output only: media with caption + action buttons
             sent = await _send_media(
                 context, chat_id, path, result, caption, reply_markup=actions,
+                thread_id=thread_id,
                 cancel=job.event, on_reserved=lambda: setattr(job, "cancellable", False),
                 job_id=session.telemetry_id,
             )
             quota.count(account)  # delivered: count before any bookkeeping
             job.counted = True  # in "used" now: no longer also active
+            finished = True
             _remember_upload(session.url, repeat, sent, result.title or session.title,
                              result, mode, quality)
             if result.subtitle_file and result.subtitle_file.exists() and mode == "video_subs":
@@ -1755,6 +1816,7 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
                             filename=result.subtitle_file.name,
                         ),
                         caption="💬 Subtitle file (also embedded when possible)",
+                        **in_topic,
                     )
                 except Exception:
                     logger.exception("subtitle send failed")
@@ -1800,6 +1862,7 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
             error=str(e),
         )
         failed = upload_failed_text(e)
+        finished = True
         try:
             await query.edit_message_text(failed, parse_mode=ParseMode.HTML)
         except TelegramError:
@@ -1808,10 +1871,13 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
                 failed,
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_reply_keyboard(),
+                **in_topic,
             )
     finally:
         jobs.drop(job)
-        if not (job.cancelled and jobs.SHUTTING_DOWN):  # shutdown: restart says "Interrupted"
+        # Shutdown: the restart says "Interrupted" - but not over a file that
+        # was delivered, or a message that already says how it ended.
+        if finished or not (job.cancelled and jobs.SHUTTING_DOWN):
             inflight_remove(chat_id, query.message.message_id)
         download_manager.cleanup_result_files(result)
         sessions.remove(session.session_id)
@@ -1938,6 +2004,11 @@ async def _send_media_attempts(context, chat_id, path, result, caption, filename
         except RetryAfter as e:
             last_err = _without_frames(e)
             wait = int(getattr(e, "retry_after", 5)) + 1
+            if attempt >= attempts:
+                # Nothing follows the wait: sleeping would only hold the
+                # upload slot for retry_after seconds, then fail anyway.
+                logger.warning("Flood control on the last attempt (%ss); giving up", wait)
+                break
             logger.warning("Flood control, waiting %ss (attempt %s)", wait, attempt)
             await _sleep(wait)
         except TimedOut as e:
@@ -2135,14 +2206,12 @@ async def _send_media_once(
                 if not _is_media_format_rejection(e, "photo"):
                     raise
                 logger.info("send_photo failed (%s), falling back to document", e)
-            except (RetryAfter, NetworkError):
-                # Flood control and transport failures (TimedOut included) go
-                # back to the retry loop. Re-sending as a document right away
-                # hit the same flood limit, or posted the image twice when the
-                # photo had in fact arrived before the timeout.
-                raise
-            except TelegramError as e:
-                logger.info("send_photo failed (%s), falling back to document", e)
+            # Anything else propagates: flood control and transport failures
+            # (TimedOut included) go back to the retry loop - re-sending as a
+            # document hit the same flood limit, or posted the image twice when
+            # it had in fact arrived - and Forbidden / ChatMigrated mean the
+            # chat can't take it at all, so a document would only upload the
+            # whole file a second time.
             f.seek(0)
             return await context.bot.send_document(
                 chat_id,
@@ -2166,14 +2235,9 @@ async def _send_media_once(
                 if not _is_media_format_rejection(e, "video"):
                     raise
                 logger.info("send_video failed (%s), falling back to document", e)
-            except RetryAfter:
-                # Flood control must be waited out by the retry loop —
-                # falling back to document here would hit the same limit again.
-                raise
-            except NetworkError:  # TimedOut included: the retry loop owns it
-                raise
-            except TelegramError as e:
-                logger.info("send_video failed (%s), falling back to document", e)
+            # Anything else propagates (see the photo branch): RetryAfter and
+            # NetworkError belong to the retry loop, and Forbidden /
+            # ChatMigrated would refuse a document just the same.
             f.seek(0)
             return await context.bot.send_document(
                 chat_id,

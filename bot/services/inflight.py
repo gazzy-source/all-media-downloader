@@ -25,6 +25,25 @@ logger = logging.getLogger(__name__)
 
 _PATH = Path(DATA_DIR) / "inflight.json"
 _LOCK = threading.Lock()
+# This process is the only writer, so the file is read once (per path) and
+# kept in memory: every job start and end used to read it back on the event
+# loop, and count() did the same from the housekeeping thread under _LOCK.
+_cache: tuple[Path, list[dict]] | None = None
+
+
+def _rows() -> list[dict]:
+    """The current rows (caller holds _LOCK)."""
+    global _cache
+    if _cache is None or _cache[0] != _PATH:
+        _cache = (_PATH, _read())
+    return _cache[1]
+
+
+def _store(rows: list[dict]) -> None:
+    """Replace the rows and persist them (caller holds _LOCK)."""
+    global _cache
+    _cache = (_PATH, rows)
+    _write(rows)
 
 
 def _read() -> list[dict]:
@@ -50,29 +69,31 @@ def _write(rows: list[dict]) -> None:
 def add(chat_id: int, message_id: int) -> None:
     """Record a status message that a running job owns."""
     with _LOCK:
-        rows = [r for r in _read()
+        rows = [r for r in _rows()
                 if not (r.get("chat_id") == chat_id and r.get("message_id") == message_id)]
         rows.append({"chat_id": chat_id, "message_id": message_id})
-        _write(rows[-200:])  # bound the file; oldest entries are least useful
+        _store(rows[-200:])  # bound the file; oldest entries are least useful
 
 
 def remove(chat_id: int, message_id: int) -> None:
     """Job finished (or failed cleanly) — it no longer needs rescuing."""
     with _LOCK:
-        rows = [r for r in _read()
+        rows = _rows()
+        kept = [r for r in rows
                 if not (r.get("chat_id") == chat_id and r.get("message_id") == message_id)]
-        _write(rows)
+        if len(kept) != len(rows):
+            _store(kept)
 
 
 def count() -> int:
     """Messages still in progress (reading a link, downloading)."""
     with _LOCK:
-        return len(_read())
+        return len(_rows())
 
 
 def drain() -> list[dict]:
     """Return everything that was still running when the process died, and clear it."""
     with _LOCK:
-        rows = _read()
-        _write([])
+        rows = list(_rows())
+        _store([])
         return rows

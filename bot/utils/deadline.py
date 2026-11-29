@@ -11,18 +11,29 @@ holding a worker. Four such links froze "Reading link…" for every user.
 raise DeadlineExceeded once the time is up or the event is set. Other threads
 (the event loop, Telegram, other jobs) are untouched: the check is a
 thread-local lookup, nothing more.
+
+Three paths around Python's own sockets are bounded too, by install_*()
+below: yt-dlp's HLS/DASH fragment threads inherit the job's limits, libcurl
+(impersonated requests) gets the time left as its total timeout and its
+connected address is checked, and an ffmpeg child is killed at the deadline
+or on Cancel.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import logging
 import socket
 import ssl
+import subprocess
 import threading
 import time
+import types
 from contextlib import contextmanager
 from typing import Iterator
 
 _local = threading.local()
+logger = logging.getLogger(__name__)
 
 
 class DeadlineExceeded(TimeoutError):
@@ -39,6 +50,12 @@ def check() -> None:
         raise DeadlineExceeded("Cancelled")
     if time.monotonic() > until:
         raise DeadlineExceeded("timed out (job took too long)")
+
+
+def remaining() -> float | None:
+    """Seconds left on this thread's deadline, or None outside one."""
+    d = getattr(_local, "d", None)
+    return None if d is None else max(0.0, d[0] - time.monotonic())
 
 
 @contextmanager
@@ -68,8 +85,11 @@ def public_only(allowed: set[tuple[str, int]] | frozenset = frozenset()) -> Iter
     could still redirect yt-dlp to 127.0.0.1 or 169.254.169.254, or list
     private hosts as HLS/DASH segments. The connected address can't lie.
 
-    Python sockets only: curl (impersonation) and ffmpeg are covered by the
-    host egress firewall (deploy/mediabot-egress.sh).
+    Python sockets (this thread, and yt-dlp's fragment threads it starts),
+    plus the address libcurl connected to (checked after the request was
+    sent, so it stops the body, not the request). ffmpeg, a redirect hop and
+    anything behind the SOCKS proxy are covered by the host egress firewall
+    (deploy/mediabot-egress.sh), which production requires.
     """
     prev = getattr(_local, "public", None)
     _local.public = frozenset(allowed)
@@ -135,12 +155,19 @@ def check_destination(address):
     return (str(addrs[0]), port, *address[2:])
 
 
-def install_socks_guard() -> None:
+def install_socks_guard(socks=None) -> bool:
     """Idempotent: check the real destination in yt-dlp's SOCKS connect/connect_ex."""
-    try:
-        from yt_dlp.socks import sockssocket
-    except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
-        return
+    if socks is None:
+        try:
+            from yt_dlp import socks
+        except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
+            logger.warning("yt-dlp socks module not found: SOCKS destinations are unchecked")
+            return False
+    sockssocket = getattr(socks, "sockssocket", None)
+    if sockssocket is None or any(getattr(sockssocket, n, None) is None
+                                  for n in ("connect", "connect_ex")):
+        logger.warning("yt-dlp sockssocket changed: SOCKS destinations are unchecked")
+        return False
     for name in ("connect", "connect_ex"):
         orig = getattr(sockssocket, name)
         if getattr(orig, "_dest_guard", False):
@@ -152,6 +179,7 @@ def install_socks_guard() -> None:
         guarded._dest_guard = True
         guarded.__name__ = name
         setattr(sockssocket, name, guarded)
+    return True
 
 
 def _guarded(orig):
@@ -169,6 +197,166 @@ def _guarded(orig):
     method.__name__ = getattr(orig, "__name__", "recv")
     method._deadline_guard = True
     return method
+
+
+class _InheritingPool(concurrent.futures.ThreadPoolExecutor):
+    """A pool whose tasks run with the submitting thread's deadline, cancel and address guard."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        d, public = getattr(_local, "d", None), getattr(_local, "public", None)
+        if d is None and public is None:
+            return super().submit(fn, *args, **kwargs)
+
+        def run():
+            prev = getattr(_local, "d", None), getattr(_local, "public", None)
+            _local.d, _local.public = d, public
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _local.d, _local.public = prev
+
+        return super().submit(run)
+
+
+def install_fragment_guard(fragment=None) -> bool:
+    """
+    Idempotent: yt-dlp's HLS/DASH fragment workers (concurrent_fragment_downloads)
+    are new threads with no thread-locals, so a public manifest listing
+    private segments was fetched unchecked and with no deadline. Only the
+    fragment downloader's pools inherit; every other thread is untouched.
+    """
+    if fragment is None:
+        try:
+            from yt_dlp.downloader import fragment
+        except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
+            logger.warning("yt-dlp fragment module not found: fragment threads are unguarded")
+            return False
+    current = getattr(fragment, "concurrent", None)
+    if getattr(current, "_deadline_guard", False):
+        return True
+    if getattr(getattr(current, "futures", None), "ThreadPoolExecutor", None) is None:
+        logger.warning("yt-dlp fragment module changed: fragment threads are unguarded")
+        return False
+    # Only the names fragment.py uses (a canary test checks the list).
+    futures = types.SimpleNamespace(ThreadPoolExecutor=_InheritingPool,
+                                    TimeoutError=concurrent.futures.TimeoutError)
+    fragment.concurrent = types.SimpleNamespace(futures=futures, _deadline_guard=True)
+    return True
+
+
+def install_curl_guard(cr=None) -> bool:
+    """
+    Idempotent. libcurl (yt-dlp's impersonation backend) does its own DNS,
+    connects and redirects, and a streamed transfer has only a 1 byte/s
+    low-speed limit: a server dripping 2 bytes a second held a worker
+    forever. Within a deadline, each request gets the time left as its
+    total timeout; within public_only, a response from a private address is
+    refused before its body is used.
+    """
+    if cr is None:
+        try:
+            from curl_cffi import requests as cr
+        except Exception:  # noqa: BLE001 - curl_cffi absent: yt-dlp uses Python sockets
+            logger.warning("curl_cffi not importable: curl guard off")
+            return False
+    try:
+        from curl_cffi.const import CurlOpt
+        timeout_opt = CurlOpt.TIMEOUT_MS
+    except Exception:  # noqa: BLE001
+        timeout_opt = None
+    session = getattr(cr, "Session", None)
+    orig = getattr(session, "request", None)
+    error = getattr(cr, "RequestsError", None)
+    if orig is None or error is None or timeout_opt is None:
+        logger.warning("curl_cffi layout changed: curl requests are unbounded and unchecked")
+        return False
+    if getattr(orig, "_deadline_guard", False):
+        return True
+
+    def request(self, *args, **kwargs):
+        left = remaining()
+        if left is not None:
+            check()
+            # Copied into the streaming handle (duphandle); a non-stream
+            # request sets its own, shorter TIMEOUT_MS.
+            self.curl.setopt(timeout_opt, max(1000, int(left * 1000)))
+        rsp = orig(self, *args, **kwargs)
+        if getattr(_local, "public", None) is not None:
+            ip = getattr(rsp, "primary_ip", "") or ""
+            if ip:
+                try:
+                    _check_address((ip, getattr(rsp, "primary_port", 0)))
+                except PrivateAddressRefused as e:
+                    try:
+                        rsp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise error(f"refused: {e}") from None
+        return rsp
+
+    request._deadline_guard = True
+    request.__name__ = "request"
+    session.request = request
+    return True
+
+
+def install_ffmpeg_guard(external=None) -> bool:
+    """
+    Idempotent: yt-dlp waits for an ffmpeg download (live or delegated HLS,
+    DASH, RTMP) with a bare proc.wait(), and ffmpeg reports no progress until
+    it exits, so the byte cap, DOWNLOAD_MAX_SECONDS and Cancel never fired.
+    Within a deadline the wait polls it; when it is up, ffmpeg is killed and
+    DeadlineExceeded propagates (yt-dlp's own handler then cleans up).
+    """
+    if external is None:
+        try:
+            from yt_dlp.downloader import external
+        except Exception:  # noqa: BLE001
+            logger.warning("yt-dlp external downloader not found: ffmpeg downloads are unbounded")
+            return False
+    base = getattr(external, "Popen", None)
+    if not isinstance(base, type) or not issubclass(base, subprocess.Popen):
+        logger.warning("yt-dlp external downloader changed: ffmpeg downloads are unbounded")
+        return False
+    if getattr(base, "_deadline_guard", False):
+        return True
+
+    class GuardedPopen(base):
+        _deadline_guard = True
+        _tripped = False
+
+        def wait(self, timeout=None):
+            if timeout is not None or self._tripped or getattr(_local, "d", None) is None:
+                return super().wait(timeout)
+            while True:
+                try:
+                    return super().wait(0.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        check()
+                    except DeadlineExceeded:
+                        self._tripped = True
+                        subprocess.Popen.kill(self)
+                        super().wait()
+                        raise
+
+    external.Popen = GuardedPopen
+    return True
+
+
+def install_network_guards() -> dict[str, bool]:
+    """Install every guard that still fits the libraries; log one line saying which are on."""
+    state = {}
+    for name, fn in (("socks", install_socks_guard), ("curl", install_curl_guard),
+                     ("fragments", install_fragment_guard), ("ffmpeg", install_ffmpeg_guard)):
+        try:
+            state[name] = bool(fn())
+        except Exception:  # noqa: BLE001 - never block startup: the firewall still applies
+            logger.exception("installing the %s guard failed", name)
+            state[name] = False
+    shown = " ".join(f"{k}={'on' if v else 'off'}" for k, v in state.items())
+    logger.info("network guards: %s", shown)
+    return state
 
 
 def install() -> None:

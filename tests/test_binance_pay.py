@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import io
 import itertools
 import json
+import urllib.error
 import urllib.parse
 
 import pytest
@@ -177,8 +179,7 @@ def test_second_transfer_same_amount_goes_to_review():
 def test_ignores_outgoing_and_non_c2c():
     o = bp.create_order(7, 100, now=T0)
     rows = [_row("t1", o["units"], T0 + 60, amount="-" + bp.fmt_units(o["units"])),
-            _row("t2", o["units"], T0 + 61, orderType="PAY"),
-            _row("t3", o["units"], T0 + 62, currency="BUSD")]
+            _row("t2", o["units"], T0 + 61, orderType="PAY")]
     assert bp.poll_once(_fetcher(rows), now=T0 + 120) == []
     assert _payments() == 0
     assert _bought(7) == 0
@@ -318,3 +319,66 @@ def test_fetch_bad_response_raises(monkeypatch, body):
                         lambda req, timeout=None: _Resp(body))
     with pytest.raises(bp.BinanceError):
         bp.fetch_transactions(1, 2)
+
+
+# ---- review follow-ups -------------------------------------------------------
+def test_incoming_non_usdt_is_surfaced_not_credited():
+    o = bp.create_order(7, 100, now=T0)
+    rows = [_row("t1", o["units"], T0 + 60, currency="BUSD"),
+            _row("t2", o["units"], T0 + 61, amount="1.123456789")]
+    ev = bp.poll_once(_fetcher(rows), now=T0 + 120)
+    assert sorted((e["kind"], e["reason"], e["tx"], e["user"]) for e in ev) == [
+        ("review", "unsupported", "t1", None), ("review", "unsupported", "t2", None)]
+    assert _payments() == 2 and _bought(7) == 0
+    assert bp._order(o["id"])["status"] == "pending"
+    assert bp.poll_once(_fetcher(rows), now=T0 + 130) == []
+
+
+def test_dense_second_fails_closed():
+    rows = [_row(f"t{i}", U + 1, T0 + 5) for i in range(100)]
+    with pytest.raises(bp.BinanceError):
+        bp.poll_once(_fetcher(rows), now=T0 + 200)
+    assert _payments() == 0 and _cursor() is None
+
+
+@pytest.mark.parametrize("exc", [http.client.IncompleteRead(b"x"),
+                                 http.client.RemoteDisconnected("bye")])
+def test_http_client_errors_become_binance_error(monkeypatch, exc):
+    def boom(req, timeout=None):
+        raise exc
+    monkeypatch.setattr(bp.urllib.request, "urlopen", boom)
+    with pytest.raises(bp.BinanceError):
+        bp.fetch_transactions(1, 2)
+
+
+def test_http_error_message_carries_binance_code(monkeypatch):
+    body = json.dumps({"code": -2015, "msg": "Invalid API-key, IP, or permissions"})
+
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad", {}, io.BytesIO(body.encode()))
+    monkeypatch.setattr(bp.urllib.request, "urlopen", boom)
+    with pytest.raises(bp.BinanceError) as ei:
+        bp.fetch_transactions(1, 2)
+    assert str(ei.value) == "http 400: -2015 Invalid API-key, IP, or permissions"
+
+
+def test_http_error_message_truncated(monkeypatch):
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 500, "x", {}, io.BytesIO(b"z" * 5000))
+    monkeypatch.setattr(bp.urllib.request, "urlopen", boom)
+    with pytest.raises(bp.BinanceError) as ei:
+        bp.fetch_transactions(1, 2)
+    assert len(str(ei.value)) <= 200
+
+
+def test_credit_manually_refuses_other_account():
+    quota.add_pack(5, 5, charge_id="binance:t1", stars=0, downloads=100)
+    o = bp.create_order(7, 100, now=T0)
+    late = o["expires"] + 3600
+    bp.poll_once(_fetcher([_row("t1", o["units"], late)]), now=late + 10)
+    # simulate a crash window: charge exists for account 5 though payment is in review
+    with pytest.raises(ValueError, match="already credited to 5"):
+        bp.credit_manually("t1", 8, 100)
+    assert _bought(8) == 0 and _bought(5) == 100
+    with bp.closing(bp._connect()) as con:
+        assert con.execute("SELECT outcome FROM binance_payments").fetchone()[0] == "review"

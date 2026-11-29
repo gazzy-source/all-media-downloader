@@ -237,7 +237,8 @@ def _handle(row: dict, tx: str, units: int, t: float, now: float, supported: boo
         _expire(con, now)
         o = con.execute(
             "SELECT * FROM binance_orders WHERE units=? AND created<=? AND ? <= expires+? "
-            "ORDER BY created DESC LIMIT 1", (units, t, t, LATE_GRACE)).fetchone()             if supported else None
+            "ORDER BY created DESC LIMIT 1", (units, t, t, LATE_GRACE),
+        ).fetchone() if supported else None
         if not supported:
             outcome, reason = "review", "unsupported"
         elif o is None:

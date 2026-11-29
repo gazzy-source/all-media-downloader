@@ -78,7 +78,7 @@ WARP also logs at DEBUG level, and the journal has no size cap; it was 3.9 GB on
 ## Download allowance and Stars packs
 
 - Every user gets `FREE_DOWNLOADS` (100) lifetime downloads, counted together across DMs, inline and groups. After that they buy packs (`DOWNLOAD_PACKS`, default 100⭐ = 100 and 10000⭐ = 10000) through `/premium` or `/buy`.
-- Channels are free, capped at `CHAT_DAILY_DOWNLOADS` (10) a day, which resets at 00:00 UTC. The same applies to a group's anonymous admins, who post as the group. Chats buy nothing. (A lifetime allowance per chat was a loophole, since making a new channel costs nothing.)
+- Channels are free, capped at `CHAT_DAILY_DOWNLOADS` (10) a day, which resets at 00:00 UTC. The same applies to a group's anonymous admins, who post as the group. Chats buy nothing. (A lifetime allowance per chat was a loophole, since making a new channel costs nothing.) Only the first `FREE_CHATS_PER_USER` (3) chats of the person who added the bot are free. A chat the bot was removed from keeps holding that person's slot for `FREE_CHAT_RELEASE_DAYS` (7) days after the removal, so removing the bot and creating the next channel does not give a fresh daily allowance.
 - The allowance check counts the account's downloads already in progress, so pasting many links at once can't run past the limit.
 - Owner commands (`ADMIN_IDS` only):
   - `/approvefree <id>` makes an account lifetime free and stops counting it; for a chat, it also lifts the daily cap. The id may be a user or a negative channel/group id, or you can reply to the person's message instead. With no argument, it lists the approved ids (in a private chat only).

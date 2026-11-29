@@ -146,6 +146,16 @@ async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Periodic temp file + session cleanup (keep disk/RAM free on small VPS)."""
     removed_sessions = sessions.cleanup_expired()
+    # The file sweep walks the whole temp tree (running jobs' fragments too):
+    # on the housekeeping thread, not the event loop every handler shares.
+    removed_files = await asyncio.get_running_loop().run_in_executor(
+        _HOUSEKEEPING, _sweep_temp_files)
+    if removed_sessions or removed_files:
+        logger.info("Cleanup: %s sessions, %s temp files", removed_sessions, removed_files)
+
+
+def _sweep_temp_files() -> int:
+    """Old temp files and empty dirs, and stale per-job cookie jars. Blocking."""
     cutoff = time.time() - TEMP_CLEANUP_HOURS * 3600
     removed_files = 0
     try:
@@ -186,8 +196,7 @@ async def cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 pass
     except Exception:
         logger.exception("cookie jar sweep failed")
-    if removed_sessions or removed_files:
-        logger.info("Cleanup: %s sessions, %s temp files", removed_sessions, removed_files)
+    return removed_files
 
 
 # Its own thread: on the shared default pool, user-triggered blocking calls

@@ -15,7 +15,7 @@
 - Feature enabled only when `BINANCE_PAY_ID`, `BINANCE_API_KEY`, `BINANCE_API_SECRET` are all non-empty; otherwise no button, no job, no HTTP.
 - `BINANCE_PACKS` default `"100:1,10000:50"` (downloads:USDT); only packs whose download count is also in `quota.PACKS` are offered.
 - Money as integers in 1e-8 units (`UNITS = 10**8`); never floats.
-- Suffix 0.0001–0.0099 USDT (`randint(1, 99) * 10_000` units), unique among pending USDT orders.
+- Suffix 0.0001–0.0499 USDT (`randint(1, 499) * 10_000` units; widened from 0.0099 after review), unique among USDT orders still inside the late grace.
 - Order TTL `BINANCE_ORDER_TTL_MIN` default 20; late grace 24 h; poll `BINANCE_POLL_SECONDS` default 45, floor 30.
 - Endpoint `GET https://api.binance.com/sapi/v1/pay/transactions`, params `startTime,endTime,limit=100,recvWindow=10000,timestamp`, HMAC-SHA256 hex `signature`, header `X-MBX-APIKEY`.
 - Only `orderType == "C2C"` with amount > 0 counts. Charge id `binance:<transactionId>`, `stars=0`.
@@ -62,7 +62,7 @@ def test_parse_usdt_packs():
 
 def test_only_packs_also_sold_for_stars(): ...  # quota.PACKS=((100,100),); BINANCE packs 100 and 500 → offers() == ((100, 10**8),)
 def test_disabled_without_keys(): ...           # key="" → enabled() is False, offers() == ()
-def test_amounts_unique_over_50_orders():       # 50 users, same pack → 50 distinct units, all in (1e8, 1e8+990_000]
+def test_amounts_unique_over_50_orders():       # 50 users, same pack → 50 distinct units, all in (1e8, 1e8+4_990_000]
 def test_second_tap_replaces_first():           # same user twice → first row status 'replaced', pending_count()==1
 def test_orders_survive_restart(tmp_path):      # create, _reset_for_tests(same path) → pending_count()==1
 def test_expired_orders_free_their_amount():    # create at now=0, then pending_count(now=21*60) == 0
@@ -116,7 +116,7 @@ def test_signature(monkeypatch):           # patch urlopen; query has signature 
 
 **Interfaces:**
 - Consumes: Tasks 1–2.
-- Produces: `handle_callback(update, context)` for `bnb:<downloads>`; `poll_job(context)` (job-queue callback); `cmd_binanceok(update, context)` — admin only, `/binanceok <transactionId> <user id> [downloads]` (downloads defaults to the matched order's, else the smallest offer).
+- Produces: `handle_callback(update, context)` for `bnb:<downloads>`; `poll_job(context)` (job-queue callback); `cmd_binanceok(update, context)` — admin only, `/binanceok <transactionId> <user id> [downloads]` (downloads defaults to the matched order's, else the pack the amount covers, else the count is required).
 
 - [ ] **Step 1: Write the failing tests** (use the fakes style of `tests/test_ship_fixes.py`)
 

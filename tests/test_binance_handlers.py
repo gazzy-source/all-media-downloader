@@ -226,7 +226,7 @@ async def test_binanceok_error_replies(monkeypatch):
     ctx.args = ["nope", "42"]
     await bh.cmd_binanceok(admin, ctx)
     assert "Unknown" in admin.effective_message.reply_text.await_args.args[0]
-    ctx.args = ["t1", "42"]
+    ctx.args = ["t1", "42", "100"]
     await bh.cmd_binanceok(admin, ctx)
     assert "already credited" in admin.effective_message.reply_text.await_args.args[0]
 
@@ -237,7 +237,7 @@ async def test_binanceok_tells_admin_when_buyer_unreachable(monkeypatch):
     monkeypatch.setattr(bp, "credit_manually", lambda tx, u, n: quota.status(u))
     ctx = _ctx()
     ctx.bot.send_message.side_effect = TelegramError("blocked")
-    ctx.args = ["t9", str(BUYER)]
+    ctx.args = ["t9", str(BUYER), "100"]
     admin = SimpleNamespace(effective_message=_msg(), effective_user=SimpleNamespace(id=OWNER))
     await bh.cmd_binanceok(admin, ctx)
     assert "Could not message" in admin.effective_message.reply_text.await_args.args[0]
@@ -267,7 +267,7 @@ async def test_binanceok_admin_only(monkeypatch):
     monkeypatch.setattr(bp, "credit_manually",
                         lambda tx, u, n: credit.append((tx, u, n)) or quota.status(u))
     ctx = _ctx()
-    ctx.args = ["t9", str(BUYER)]
+    ctx.args = ["t9", str(BUYER), "100"]
     stranger = SimpleNamespace(effective_message=_msg(), effective_user=SimpleNamespace(id=5))
     await bh.cmd_binanceok(stranger, ctx)
     assert not credit and not stranger.effective_message.reply_text.await_count

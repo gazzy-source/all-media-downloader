@@ -66,7 +66,7 @@ is. Wider aim: easy payments help the bot grow toward 100+ monthly users.
   50 USDT. Config `BINANCE_PACKS="100:1,10000:50"` (downloads:USDT); only
   packs also present in `DOWNLOAD_PACKS` are offered.
 - **Order**: buyer taps "Pay with Binance (USDT)" on a pack (private chat
-  only). Bot creates an order: base price + random suffix 0.0001–0.0099,
+  only). Bot creates an order: base price + random suffix 0.0001–0.0499,
   unique among pending USDT orders, valid 20 minutes. Message shows the
   Pay ID and the exact amount (copyable), with a warning that any other
   amount needs manual review. One pending order per user; a new tap

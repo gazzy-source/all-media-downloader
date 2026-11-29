@@ -72,15 +72,15 @@ WARP also logs at DEBUG level, and the journal has no size cap; it was 3.9 GB on
 
 ## Binance Pay
 
-An optional second way to buy packs: the buyer sends an exact USDT amount (a unique 0.0001-0.0099 suffix identifies the order) to the owner's personal Binance Pay ID; the bot polls the Pay history and credits the pack. Enabled only when all three required variables are set; otherwise there is no button, no job and no HTTP.
+An optional second way to buy packs: the buyer sends an exact USDT amount (a unique 0.0001-0.0499 suffix identifies the order; 499 amounts per pack, each held while its order is open plus the 24 h late grace) to the owner's personal Binance Pay ID; the bot polls the Pay history and credits the pack. Enabled only when all three required variables are set; otherwise there is no button, no job and no HTTP.
 
 - Required env: `BINANCE_PAY_ID`, `BINANCE_API_KEY`, `BINANCE_API_SECRET`. Optional: `BINANCE_PACKS` (`downloads:usdt,...`, only packs also sold for Stars), `BINANCE_ORDER_TTL_MIN` (default 20), `BINANCE_POLL_SECONDS` (default 45, minimum 30).
 - Create a **read-only** API key (no trading, no withdrawals) restricted to the VPS egress IP whitelist. Keep key and secret only in the service environment file, never in the repo.
 - Before go-live, make one small real transfer from another Binance account and confirm the pack is credited and the admin DM arrives.
 - Polling runs only while an order could still be paid and relies on a 5-minute re-scan overlap, so a restart or short outage does not lose payments (crediting is idempotent per transaction).
-- Payments that cannot be matched safely (wrong amount, late, duplicate, non-USDT) are DMed to `ADMIN_IDS` with the transaction id and reason. Credit one with `/binanceok <transactionId> <user id> [downloads]`.
+- Payments that cannot be matched safely (wrong amount, late, duplicate, non-USDT) are DMed to `ADMIN_IDS` with the transaction id and reason. Credit one with `/binanceok <transactionId> <user id> [downloads]`; without a count it credits the matched order's pack, else the pack whose price the amount covers (base to base + 0.0499 USDT), else it asks for the count.
 - Refunds are manual: `/refund <payer id>` takes the downloads back but never calls Telegram; send the USDT back yourself in Binance.
-- On first enable only transfers made after the first poll (plus the 5-minute overlap) are seen; the owner's unrelated past personal transfers are not replayed. Each user may hold 5 orders per 24 h (tapping the same pack again returns the same amount). `/binancepending` lists payments waiting for `/binanceok`.
+- On first enable only transfers made after the first poll (plus the 5-minute overlap) are seen; the owner's unrelated past personal transfers are not replayed. After an idle spell polling resumes from the oldest still-payable order, not the old cursor. If every amount of a pack is reserved, buyers are told to try again and admins get one alert per hour per pack. Each user may hold 5 orders per 24 h (tapping the same pack again returns the same amount). `/binancepending` lists payments waiting for `/binanceok`.
 - Telegram asks bots selling digital goods to use Stars; offering another payment method is the owner's risk.
 - Risk: receiving personal C2C payments for goods can lead Binance to freeze or review the account. Keep volumes modest and be ready to answer compliance questions.
 

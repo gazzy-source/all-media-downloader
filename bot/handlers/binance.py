@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 _poll_lock = asyncio.Lock()
 _ALERT_EVERY = 3600.0
 _last_alert = float("-inf")  # monotonic time of the last error alert to the owner
+_last_busy_alert: dict[int, float] = {}  # pack -> monotonic time of its "all reserved" alert
 
 
 def _order_text(units: int) -> str:
@@ -70,7 +71,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await msg.reply_text("⏳ You have several unpaid Binance orders. Pay one of "
                                  "them, or try again tomorrow.")
         else:  # "busy": no free amount right now
+            logger.warning("no free Binance amount for the %s-download pack", parts[1])
             await msg.reply_text("Binance payments are busy right now — try again in a minute.")
+            await _alert_busy(context, int(parts[1]))
         return
     except Exception:  # noqa: BLE001
         logger.exception("could not create a Binance order for %s", user.id)
@@ -90,6 +93,25 @@ async def _alert_error(context, exc: Exception) -> None:
     _last_alert = now
     await _tell_admins(context, "⚠️ Binance Pay polling failed: "
                                 f"<code>{_html(type(exc).__name__)}: {_html(str(exc)[:200])}</code>")
+
+
+async def _alert_busy(context, downloads: int) -> None:
+    """Every amount of a pack is reserved: tell the owner, at most once an hour per pack."""
+    now = time.monotonic()
+    if now - _last_busy_alert.get(downloads, float("-inf")) < _ALERT_EVERY:
+        return
+    _last_busy_alert[downloads] = now
+    await _tell_admins(context, f"⚠️ Binance amounts for the {_n(downloads)}-download pack "
+                                "are all reserved: buyers are told to try again later.")
+
+
+def _hint_downloads(ev: dict) -> int | None:
+    """The pack /binanceok would credit for this event without a count, or None."""
+    if ev.get("downloads"):
+        return ev["downloads"]
+    if ev.get("reason") == "unsupported" or str(ev.get("currency", "")).upper() != "USDT":
+        return None
+    return binance_pay.pack_for_units(int(ev.get("units") or 0))
 
 
 async def _tell_admins_ok(context, text: str) -> bool:
@@ -120,12 +142,16 @@ async def _announce(context, ev: dict) -> bool:
         return True
     who = f" from Binance ID <code>{_html(ev['payer'])}</code>" if ev.get("payer") else ""
     uid = ev.get("user") or "&lt;user id&gt;"
+    n = _hint_downloads(ev)
+    credit = (f"<code>/binanceok {tx} {uid}</code> ({_n(n)} downloads)" if n else
+              f"<code>/binanceok {tx} {uid} &lt;downloads&gt;</code> (no pack matches "
+              "this amount: give the count)")
     # A review payment nobody was told about would be hidden for good.
     return await _tell_admins_ok(
         context,
         f"🔎 Binance payment needs a manual check{who}.\n"
         f"Tx: <code>{tx}</code>\nAmount: {amount} USDT\nReason: {_html(ev['reason'])}\n"
-        f"Credit with: <code>/binanceok {tx} {uid}</code>")
+        f"Credit with: {credit}")
 
 
 async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -176,23 +202,34 @@ async def cmd_binancepending(update: Update, context: ContextTypes.DEFAULT_TYPE)
         lines.append(f"• <code>{_html(r['tx'])}</code> {_html(r['amount'])} {_html(r['currency'])} "
                      f"— {_html(r['reason'])}, {when} UTC{who}")
     await msg.reply_text("🔎 <b>Binance payments to review</b>\n\n" + "\n".join(lines)
-                         + "\n\nCredit with <code>/binanceok &lt;tx&gt; &lt;user id&gt;</code>",
+                         + "\n\nCredit with <code>/binanceok &lt;tx&gt; &lt;user id&gt; "
+                           "[downloads]</code>",
                          parse_mode=ParseMode.HTML)
 
 
 def _default_downloads(tx: str) -> int | None:
-    """The matched order's pack for this payment, else the smallest offer."""
+    """
+    The matched order's pack for this payment, else the offer its USDT amount
+    pays for (base up to base + the largest suffix). None: give the count.
+    KeyError: the poller has not seen this transaction.
+    """
     try:
         with closing(binance_pay._connect()) as con:
-            r = con.execute("SELECT order_id FROM binance_payments WHERE transaction_id=?",
-                            (tx,)).fetchone()
-        o = binance_pay._order(r[0]) if r and r[0] else None
+            r = con.execute("SELECT order_id, units, currency, reason FROM binance_payments "
+                            "WHERE transaction_id=?", (tx,)).fetchone()
+    except Exception:  # noqa: BLE001 — the admin gives the count instead
+        logger.exception("could not look up the order of %s", tx)
+        return None
+    if r is None:
+        raise KeyError(tx)
+    try:
+        o = binance_pay._order(r[0]) if r[0] else None
         if o:
             return o["downloads"]
-    except Exception:  # noqa: BLE001 — fall back to the smallest offer
+        return _hint_downloads({"units": r[1], "currency": r[2], "reason": r[3]})
+    except Exception:  # noqa: BLE001 — the admin gives the count instead
         logger.exception("could not look up the order of %s", tx)
-    offers = binance_pay.offers()
-    return min(n for n, _ in offers) if offers else None
+        return None
 
 
 async def cmd_binanceok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -205,9 +242,15 @@ async def cmd_binanceok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await msg.reply_text("Usage: /binanceok <transactionId> <user id> [downloads]")
         return
     tx, target = args[0], int(args[1])
-    downloads = int(args[2]) if len(args) == 3 else await asyncio.to_thread(_default_downloads, tx)
+    try:
+        downloads = (int(args[2]) if len(args) == 3
+                     else await asyncio.to_thread(_default_downloads, tx))
+    except KeyError:
+        await msg.reply_text("Unknown transaction id (the poller has not seen it).")
+        return
     if not downloads:
-        await msg.reply_text("Binance Pay is not enabled; give the downloads explicitly.")
+        await msg.reply_text("Usage: /binanceok <transactionId> <user id> <downloads> — "
+                             "no pack matches this payment, so give the count.")
         return
     try:
         st = await asyncio.to_thread(binance_pay.credit_manually, tx, target, downloads)

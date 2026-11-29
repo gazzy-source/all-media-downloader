@@ -10,7 +10,7 @@ from urllib.request import Request
 
 from bot.utils.helpers import IMAGE_EXTS
 from bot.utils import redact
-from bot.utils.deadline import deadline
+from bot.utils.deadline import deadline, public_only
 from bot.utils.safe_fetch import open_public as urlopen
 
 logger = logging.getLogger(__name__)
@@ -146,7 +146,11 @@ def _detect_via_ytdlp(url: str) -> str:
         # libcurl (impersonation) bypasses the socket deadline, so no
         # impersonation for a mere type probe.
         opts.pop("impersonate", None)
-        with deadline(30), yt_dlp.YoutubeDL(opts) as ydl:
+        # public_only like every other yt-dlp call: the entry URL was checked,
+        # but a redirect to a private host was followed here unchecked.
+        from bot.services.downloader import _local_services
+
+        with deadline(30), public_only(_local_services()), yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
             logger.info("probe empty → image: %s", redact.url(url))

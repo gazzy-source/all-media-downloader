@@ -11,18 +11,29 @@ holding a worker. Four such links froze "Reading link…" for every user.
 raise DeadlineExceeded once the time is up or the event is set. Other threads
 (the event loop, Telegram, other jobs) are untouched: the check is a
 thread-local lookup, nothing more.
+
+Three paths around Python's own sockets are bounded too, by install_*()
+below: yt-dlp's HLS/DASH fragment threads inherit the job's limits, libcurl
+(impersonated requests) gets the time left as its total timeout and its
+connected address is checked, and an ffmpeg child is killed at the deadline
+or on Cancel.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import logging
 import socket
 import ssl
+import subprocess
 import threading
 import time
+import types
 from contextlib import contextmanager
 from typing import Iterator
 
 _local = threading.local()
+logger = logging.getLogger(__name__)
 
 
 class DeadlineExceeded(TimeoutError):
@@ -39,6 +50,12 @@ def check() -> None:
         raise DeadlineExceeded("Cancelled")
     if time.monotonic() > until:
         raise DeadlineExceeded("timed out (job took too long)")
+
+
+def remaining() -> float | None:
+    """Seconds left on this thread's deadline, or None outside one."""
+    d = getattr(_local, "d", None)
+    return None if d is None else max(0.0, d[0] - time.monotonic())
 
 
 @contextmanager
@@ -68,8 +85,11 @@ def public_only(allowed: set[tuple[str, int]] | frozenset = frozenset()) -> Iter
     could still redirect yt-dlp to 127.0.0.1 or 169.254.169.254, or list
     private hosts as HLS/DASH segments. The connected address can't lie.
 
-    Python sockets only: curl (impersonation) and ffmpeg are covered by the
-    host egress firewall (deploy/mediabot-egress.sh).
+    Python sockets (this thread, and yt-dlp's fragment threads it starts),
+    plus the address libcurl connected to (checked after the request was
+    sent, so it stops the body, not the request). ffmpeg, a redirect hop and
+    anything behind the SOCKS proxy are covered by the host egress firewall
+    (deploy/mediabot-egress.sh), which production requires.
     """
     prev = getattr(_local, "public", None)
     _local.public = frozenset(allowed)
@@ -169,6 +189,129 @@ def _guarded(orig):
     method.__name__ = getattr(orig, "__name__", "recv")
     method._deadline_guard = True
     return method
+
+
+class _InheritingPool(concurrent.futures.ThreadPoolExecutor):
+    """A pool whose tasks run with the submitting thread's deadline, cancel and address guard."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        d, public = getattr(_local, "d", None), getattr(_local, "public", None)
+        if d is None and public is None:
+            return super().submit(fn, *args, **kwargs)
+
+        def run():
+            prev = getattr(_local, "d", None), getattr(_local, "public", None)
+            _local.d, _local.public = d, public
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _local.d, _local.public = prev
+
+        return super().submit(run)
+
+
+def install_fragment_guard() -> None:
+    """
+    Idempotent: yt-dlp's HLS/DASH fragment workers (concurrent_fragment_downloads)
+    are new threads with no thread-locals, so a public manifest listing
+    private segments was fetched unchecked and with no deadline. Only the
+    fragment downloader's pools inherit; every other thread is untouched.
+    """
+    try:
+        from yt_dlp.downloader import fragment
+    except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
+        logger.warning("yt-dlp fragment module not found: fragment threads are unguarded")
+        return
+    current = getattr(fragment, "concurrent", None)
+    if getattr(current, "_deadline_guard", False):
+        return
+    futures = types.SimpleNamespace(**{k: getattr(concurrent.futures, k)
+                                       for k in dir(concurrent.futures) if not k.startswith("__")})
+    futures.ThreadPoolExecutor = _InheritingPool
+    fragment.concurrent = types.SimpleNamespace(futures=futures, _deadline_guard=True)
+
+
+def install_curl_guard() -> None:
+    """
+    Idempotent. libcurl (yt-dlp's impersonation backend) does its own DNS,
+    connects and redirects, and a streamed transfer has only a 1 byte/s
+    low-speed limit: a server dripping 2 bytes a second held a worker
+    forever. Within a deadline, each request gets the time left as its
+    total timeout; within public_only, a response from a private address is
+    refused before its body is used.
+    """
+    try:
+        from curl_cffi import requests as cr
+        from curl_cffi.const import CurlOpt
+    except Exception:  # noqa: BLE001 - curl_cffi absent: yt-dlp uses Python sockets
+        return
+    orig = cr.Session.request
+    if getattr(orig, "_deadline_guard", False):
+        return
+
+    def request(self, *args, **kwargs):
+        left = remaining()
+        if left is not None:
+            check()
+            # Copied into the streaming handle (duphandle); a non-stream
+            # request sets its own, shorter TIMEOUT_MS.
+            self.curl.setopt(CurlOpt.TIMEOUT_MS, max(1000, int(left * 1000)))
+        rsp = orig(self, *args, **kwargs)
+        if getattr(_local, "public", None) is not None:
+            ip = getattr(rsp, "primary_ip", "") or ""
+            if ip:
+                try:
+                    _check_address((ip, getattr(rsp, "primary_port", 0)))
+                except PrivateAddressRefused as e:
+                    try:
+                        rsp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise cr.RequestsError(f"refused: {e}") from None
+        return rsp
+
+    request._deadline_guard = True
+    request.__name__ = "request"
+    cr.Session.request = request
+
+
+def install_ffmpeg_guard() -> None:
+    """
+    Idempotent: yt-dlp waits for an ffmpeg download (live or delegated HLS,
+    DASH, RTMP) with a bare proc.wait(), and ffmpeg reports no progress until
+    it exits, so the byte cap, DOWNLOAD_MAX_SECONDS and Cancel never fired.
+    Within a deadline the wait polls it; when it is up, ffmpeg is killed and
+    DeadlineExceeded propagates (yt-dlp's own handler then cleans up).
+    """
+    try:
+        from yt_dlp.downloader import external
+    except Exception:  # noqa: BLE001
+        logger.warning("yt-dlp external downloader not found: ffmpeg downloads are unbounded")
+        return
+    base = external.Popen
+    if getattr(base, "_deadline_guard", False):
+        return
+
+    class GuardedPopen(base):
+        _deadline_guard = True
+        _tripped = False
+
+        def wait(self, timeout=None):
+            if timeout is not None or self._tripped or getattr(_local, "d", None) is None:
+                return super().wait(timeout)
+            while True:
+                try:
+                    return super().wait(0.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        check()
+                    except DeadlineExceeded:
+                        self._tripped = True
+                        subprocess.Popen.kill(self)
+                        super().wait()
+                        raise
+
+    external.Popen = GuardedPopen
 
 
 def install() -> None:

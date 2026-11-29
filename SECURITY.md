@@ -47,6 +47,21 @@ If a token leaks:
 - Temp file cleanup  
 - No token logging  
 
+## Private-network access (SSRF): residual risk
+
+Links are checked before download, and every yt-dlp connection made from Python (including HLS/DASH fragment threads and the SOCKS destination) must reach a public address. Two paths are only partly covered in-process:
+
+- **libcurl** (impersonated requests for non-YouTube hosts) resolves, connects and follows redirects itself. The bot refuses a response whose connected address is private, but the request has already been sent by then. Behind the WARP proxy the connected address is the proxy itself.
+- **ffmpeg** opens its own connections.
+
+The host egress firewall (`deploy/mediabot-egress.sh`, see `docs/OPERATIONS.md`) is therefore a **required** control: without it, a crafted link can make the bot fetch from loopback, the Docker bridge, the cloud metadata address or private networks. Docker Compose deployments get no equivalent.
+
+Other operator notes:
+
+- The operator's cookie jar is a fallback for content that needs a login. Only `private`, `premium_only` and `subscriber_only` items are refused, so content the operator's account can see (for example accounts it follows) can be fetched by any user. Leave `COOKIES_FILE` unset if that is unacceptable.
+- CI actions and the Docker base image are referenced by tag, not digest; CI has read-only permissions and no secrets.
+- `scripts/update_ytdlp.sh` installs the newest yt-dlp weekly (tests must pass first). A compromised release would run as the bot user within a week.
+
 ## Scope notes
 
 This bot downloads **public** (or cookie-authenticated) media via [yt-dlp](https://github.com/yt-dlp/yt-dlp). Operators are responsible for:

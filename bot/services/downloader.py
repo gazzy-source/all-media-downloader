@@ -256,9 +256,17 @@ def _finish_cover(state: dict, work_dir: Path) -> Path | None:
     return _telegram_cover(work_dir)
 
 
-from bot.utils.deadline import install_socks_guard  # noqa: E402
+from bot.utils.deadline import (  # noqa: E402
+    install_curl_guard,
+    install_ffmpeg_guard,
+    install_fragment_guard,
+    install_socks_guard,
+)
 
 install_socks_guard()
+install_fragment_guard()
+install_curl_guard()
+install_ffmpeg_guard()
 
 
 def _local_services() -> frozenset:
@@ -839,6 +847,10 @@ def _base_opts(
         "fragment_retries": 6,
         "file_access_retries": 2,
         "concurrent_fragment_downloads": 4,
+        # ffmpeg downloads (live/delegated HLS, DASH, RTMP): give up on 30 s
+        # of silence. The wall clock (deadline.install_ffmpeg_guard) bounds a
+        # stream that keeps sending.
+        "external_downloader_args": {"ffmpeg_i": ["-rw_timeout", "30000000"]},
         "buffersize": 1024 * 256,
         # NOTE: http_chunk_size is NOT set globally. It makes yt-dlp fetch via
         # 10 MB Range requests, which breaks fragmented HLS/DASH downloads — the

@@ -42,7 +42,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from bot.config import (
@@ -244,15 +244,26 @@ def _open_bot_markup(bot_username: str, start: str = "inline") -> InlineKeyboard
     )
 
 
+_PUBLIC_CHECK_TIMEOUT = 3.0
+
+
 async def _is_public(url: str) -> bool:
     try:
         await asyncio.wait_for(
-            asyncio.get_running_loop().run_in_executor(None, check_public_url, url), 3
+            asyncio.get_running_loop().run_in_executor(None, check_public_url, url),
+            _PUBLIC_CHECK_TIMEOUT,
         )
         return True
     except UnresolvableURLError:
         return True  # a typo/dead domain: the download will say so itself
-    except (UnsafeURLError, asyncio.TimeoutError):
+    except asyncio.TimeoutError:
+        # The default pool was busy (Pinterest probes, short-link expansion),
+        # which says nothing about the link. Not refused here: the download
+        # checks the URL again, and its connects are held to public addresses.
+        logger.info("public-address check still waiting after %ss; letting the download "
+                    "re-check it: %s", _PUBLIC_CHECK_TIMEOUT, redact.url(url))
+        return True
+    except UnsafeURLError:
         return False
 
 
@@ -646,6 +657,7 @@ async def handle_chosen_inline_result(update: Update, context: ContextTypes.DEFA
                 await context.bot.edit_message_caption(
                     inline_message_id=imid, caption=(head + text)[:1024],
                     parse_mode=ParseMode.HTML, reply_markup=give_up)
+                state["final"] = True  # the card says how it ended: nothing to rescue
             except TelegramError as e:
                 logger.info("inline final edit failed: %s", e)
 
@@ -681,12 +693,23 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
         emit(telemetry_id, "cache", outcome="hit", kind=hit.get("kind", "unknown"),
              cache_hit="yes", delivery="cached_swap", avoided_download="yes")
         logger.info("inline cache hit — swapping cached %s", mode)
-        if await _swap_in(context, imid, hit["kind"], hit["file_id"], hit.get("title", "")):
+        swapped = await _swap_in(context, imid, hit["kind"], hit["file_id"], hit.get("title", ""))
+        if swapped in (SWAP_OK, SWAP_UNCONFIRMED):
             quota.count(user_id)
             job.counted = True  # in "used" now: no longer also active
+            state["delivered"] = True
             record_download(user_id, url, hit.get("title") or "", platform_from_url(url), mode,
                             INLINE_QUALITY, True)
             emit_terminal(telemetry_id, "success", delivery="cached")
+            return
+        if swapped == SWAP_GONE:
+            emit_terminal(telemetry_id, "cancelled", **{"class": "cancelled"})
+            return  # the card no longer exists: nobody is waiting for it
+        if swapped == SWAP_FAILED:
+            # Flood wait or a network blip: the shared entry is every user's
+            # instant answer for this link, so it stays.
+            emit_terminal(telemetry_id, "failure", **{"class": "transport"})
+            await finish(_SWAP_BUSY_TEXT)
             return
         inline_cache.forget(url, _key(mode, url))  # Telegram refused it: fetch afresh below
     logger.info("inline cache miss — downloading %s", mode)
@@ -810,18 +833,20 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             return
         kind, file_id = found
         title = (result.title or title or "")[:200]
-        if not await _swap_in(context, imid, kind, file_id, title):
+        swapped = await _swap_in(context, imid, kind, file_id, title)
+        if swapped == SWAP_REFUSED:
             state["done"] = False
             if STORAGE_CHAT_ID is None:
                 await _quiet_delete(context, chat, sent.message_id)  # not left in the admin's DM
             emit_terminal(telemetry_id, "failure", **{"class": "telegram_refused"})
             await finish("❌ Telegram refused this file here. Tap <b>Open bot</b> to get it.")
             return
-        quota.count(user_id)  # delivered: count before any bookkeeping can fail
-        job.counted = True  # in "used" now: no longer also active
         # Cached only once Telegram has accepted it in a message (an invalid
         # file_id would make every later inline answer for this link fail as
         # a whole) — and only if it IS the promised quality, not a fallback.
+        # The storage upload is that message: a swap that failed for flood
+        # control or the network, or whose card is gone, says nothing against
+        # the file, and the next request for the link is then instant.
         if inline_cache.good_enough(mode, INLINE_QUALITY, result):
             inline_cache.put(
                 url,
@@ -833,6 +858,17 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             )
         if STORAGE_CHAT_ID is None:
             await _quiet_delete(context, chat, sent.message_id)
+        if swapped == SWAP_GONE:
+            emit_terminal(telemetry_id, "cancelled", **{"class": "cancelled"})
+            return  # the card no longer exists: nobody is waiting for it
+        if swapped == SWAP_FAILED:
+            state["done"] = False
+            emit_terminal(telemetry_id, "failure", **{"class": "transport"})
+            await finish(_SWAP_BUSY_TEXT)
+            return
+        quota.count(user_id)  # delivered: count before any bookkeeping can fail
+        job.counted = True  # in "used" now: no longer also active
+        state["delivered"] = True
         record_download(user_id, url, title, platform, mode, INLINE_QUALITY, True, file_size=size)
         emit_terminal(telemetry_id, "success", total_ms=int((time.monotonic() - started) * 1000))
         logger.info("inline %s delivered in %.1fs (%s) [%s]: %s", mode,
@@ -848,22 +884,86 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
     finally:
         ticker.cancel()
         _STATUS.pop(imid, None)
-        if not jobs.SHUTTING_DOWN:  # on shutdown the restart rescues the card
+        # On shutdown the restart rescues the card, unless it already holds
+        # the file or says how it ended ("Interrupted" would overwrite it).
+        if not jobs.SHUTTING_DOWN or state.get("delivered") or state.get("final"):
             inline_cache.drop_pending(imid)
         if result is not None:
             download_manager.cleanup_result_files(result)
 
 
-async def _swap_in(context, imid: str, kind: str, file_id: str, title: str) -> bool:
+SWAP_OK = "ok"
+SWAP_UNCONFIRMED = "unconfirmed"  # timed out every time: it most likely landed
+SWAP_REFUSED = "refused"  # Telegram rejected the FILE here
+SWAP_GONE = "gone"  # the inline card no longer exists
+SWAP_FAILED = "failed"  # flood control / network, still failing after retries
+_SWAP_ATTEMPTS = 3
+_SWAP_MAX_WAIT = 30.0  # longest flood wait honoured while the user watches the card
+_SWAP_BUSY_TEXT = ("⏳ Telegram is busy and the file could not be put here. "
+                   "Send the link again in a minute.")
+_FILE_REJECTIONS = ("file", "wrong type", "identifier", "media", "http url", "web page")
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _retry_after_seconds(err: RetryAfter) -> float:
+    ra = getattr(err, "retry_after", 5)
+    return ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
+
+
+async def _swap_in(context, imid: str, kind: str, file_id: str, title: str) -> str:
+    """
+    Put the file into the inline card; one of the SWAP_* outcomes.
+
+    Only SWAP_REFUSED is about the file (callers forget a cached entry for
+    it). Flood waits and network errors are retried. A timeout may have been
+    applied anyway, so a retry answered "message is not modified" means the
+    first one landed.
+    """
     cap = f"<b>{_esc(title)}</b>" if title else ""
-    try:
-        await context.bot.edit_message_media(
-            inline_message_id=imid, media=_input_media(kind, file_id, cap)
-        )
-        return True
-    except TelegramError:
-        logger.exception("could not swap the inline placeholder for the media")
-        return False
+    timed_out = False
+    for attempt in range(1, _SWAP_ATTEMPTS + 1):
+        last = attempt == _SWAP_ATTEMPTS
+        try:
+            await context.bot.edit_message_media(
+                inline_message_id=imid, media=_input_media(kind, file_id, cap)
+            )
+            return SWAP_OK
+        except RetryAfter as e:
+            wait = _retry_after_seconds(e) + 1
+            logger.warning("inline swap: flood control (%ss, attempt %s)", wait, attempt)
+            if last or wait > _SWAP_MAX_WAIT:
+                return SWAP_FAILED
+            await _sleep(wait)
+        except TimedOut as e:  # before BadRequest/NetworkError: a subclass of the latter
+            timed_out = True
+            logger.warning("inline swap timed out (attempt %s): %s", attempt, e)
+            if last:
+                return SWAP_UNCONFIRMED
+            await _sleep(2 * attempt)
+        except BadRequest as e:
+            text = str(e).lower()
+            if "not modified" in text and timed_out:
+                return SWAP_OK  # the timed-out edit had landed
+            if "message_id_invalid" in text or "message to edit not found" in text:
+                logger.info("inline card gone before the swap: %s", e)
+                return SWAP_GONE
+            if any(m in text for m in _FILE_REJECTIONS):
+                logger.warning("Telegram refused the file in the inline card: %s", e)
+                return SWAP_REFUSED
+            logger.warning("inline swap rejected: %s", e)
+            return SWAP_FAILED
+        except NetworkError as e:
+            logger.warning("inline swap: network error (attempt %s): %s", attempt, e)
+            if last:
+                return SWAP_FAILED
+            await _sleep(2 * attempt)
+        except TelegramError as e:
+            logger.warning("could not swap the inline placeholder for the media: %s", e)
+            return SWAP_FAILED
+    return SWAP_FAILED  # pragma: no cover - the loop always returns
 
 
 def _known_title(url: str, code: str, ref: str) -> str:

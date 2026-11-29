@@ -118,3 +118,238 @@ class TestBinanceReviewCurrency:
         assert await bh._announce(ctx, ev)
         admin = [c.args[1] for c in ctx.bot.send_message.await_args_list if c.args[0] == 1]
         assert any("paid 1.0001 USDT" in t for t in admin)
+
+
+# B1 / B2 / B7 ------------------------------------------------------ inline
+from tests.test_inline import InlineBot, _chosen, _result, _update  # noqa: E402
+
+URL = "https://youtu.be/abc"
+
+
+async def _coro(value):
+    return value
+
+
+@pytest.fixture
+def inline_ctx(monkeypatch, tmp_path):
+    """tests/test_inline.py's ctx fixture."""
+    from types import SimpleNamespace
+
+    import bot.handlers.inline as inl
+    from bot.services import inline_cache
+
+    inline_cache._reset_for_tests(tmp_path / "inline_cache.json")
+    monkeypatch.setattr(inl, "STORAGE_CHAT_ID", None)
+    monkeypatch.setattr(inl, "ADMIN_IDS", {1})
+    monkeypatch.setattr(inl, "INLINE_ENABLED", True)
+    monkeypatch.setattr(inl, "check_public_url", lambda url: None)
+    monkeypatch.setattr(inl, "_fetch_title", lambda url: "Cool Clip")
+    monkeypatch.setattr(inl, "record_download", lambda *a, **k: None)
+    monkeypatch.setattr(inl.rate_limiter, "allow", lambda uid: (True, 0))
+    monkeypatch.setattr(inl.inline_query_limiter, "allow", lambda uid: (True, 0))
+    return SimpleNamespace(bot=InlineBot())
+
+
+def _storage_msg(file_id="NEWVID"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(message_id=9, video=SimpleNamespace(file_id=file_id),
+                           audio=None, document=None, photo=None, animation=None)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    import bot.handlers.inline as inl
+
+    slept = []
+
+    async def fake(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(inl, "_sleep", fake, raising=False)
+    return slept
+
+
+class TestInlineDeliveredDuringShutdown:
+    async def test_delivered_card_is_not_rescued_as_interrupted(self, inline_ctx, monkeypatch,
+                                                                tmp_path):
+        import bot.handlers.download as hd
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache, jobs
+
+        res = _result(tmp_path)
+
+        async def send_then_shutdown(*a, **k):
+            jobs.shutdown_all()  # a deploy lands while the upload is in flight
+            return _storage_msg()
+
+        monkeypatch.setattr(jobs, "SHUTTING_DOWN", False)
+        monkeypatch.setattr(inl.download_manager, "download", lambda **kw: _coro(res))
+        monkeypatch.setattr(inl.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send_then_shutdown)
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert inline_ctx.bot.media_edits, "the file was swapped in"
+        assert "IMID" not in inline_cache.drain_pending(), "delivered: nothing to rescue"
+
+    async def test_undelivered_card_is_still_rescued(self, inline_ctx, monkeypatch):
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache, jobs
+        from bot.services.downloader import DownloadResult
+
+        async def download_then_shutdown(**kw):
+            jobs.shutdown_all()
+            return DownloadResult(success=False, error="Cancelled", mode="video")
+
+        monkeypatch.setattr(jobs, "SHUTTING_DOWN", False)
+        monkeypatch.setattr(inl.download_manager, "download", download_then_shutdown)
+        monkeypatch.setattr(inl.download_manager, "cleanup_result_files", lambda r: None)
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert "IMID" in inline_cache.drain_pending()
+
+
+class TestInlineTransientSwapErrors:
+    async def test_cache_hit_flood_wait_is_retried_not_forgotten(self, inline_ctx, monkeypatch,
+                                                                 no_sleep):
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from telegram.error import RetryAfter
+
+        inline_cache.put(URL, inl._key("video"), file_id="GOOD", kind="video", title="T")
+        calls = []
+
+        async def flaky(inline_message_id=None, media=None, **kw):
+            calls.append(media.media)
+            if len(calls) == 1:
+                raise RetryAfter(3)
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", flaky)
+        monkeypatch.setattr(inl.download_manager, "download",
+                            lambda **k: pytest.fail("a cache hit must not download"))
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert calls == ["GOOD", "GOOD"]
+        assert no_sleep and no_sleep[0] >= 3
+        assert inline_cache.get(URL, inl._key("video"))["file_id"] == "GOOD"
+
+    async def test_cache_hit_network_blip_keeps_the_shared_entry(self, inline_ctx, monkeypatch,
+                                                                 no_sleep):
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from telegram.error import NetworkError
+
+        inline_cache.put(URL, inl._key("video"), file_id="GOOD", kind="video", title="T")
+
+        async def down(**kw):
+            raise NetworkError("connection reset")
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", down)
+        monkeypatch.setattr(inl.download_manager, "download",
+                            lambda **k: pytest.fail("a network blip is no reason to download"))
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert inline_cache.get(URL, inl._key("video"))["file_id"] == "GOOD"
+        assert "refused" not in inline_ctx.bot.captions[-1]
+
+    async def test_fresh_swap_flood_wait_is_retried_and_cached(self, inline_ctx, monkeypatch,
+                                                               tmp_path, no_sleep):
+        import bot.handlers.download as hd
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from telegram.error import RetryAfter
+
+        res = _result(tmp_path)
+        calls = []
+
+        async def flaky(inline_message_id=None, media=None, **kw):
+            calls.append(media.media)
+            if len(calls) == 1:
+                raise RetryAfter(2)
+
+        async def send(*a, **k):
+            return _storage_msg()
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", flaky)
+        monkeypatch.setattr(inl.download_manager, "download", lambda **kw: _coro(res))
+        monkeypatch.setattr(inl.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send)
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert calls == ["NEWVID", "NEWVID"]
+        assert inline_cache.get(URL, inl._key("video"))["file_id"] == "NEWVID"
+        assert not any("refused" in (c or "") for c in inline_ctx.bot.captions)
+
+    async def test_fresh_swap_that_keeps_failing_still_caches_the_file(
+            self, inline_ctx, monkeypatch, tmp_path, no_sleep):
+        import bot.handlers.download as hd
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from telegram.error import NetworkError
+
+        res = _result(tmp_path)
+
+        async def down(**kw):
+            raise NetworkError("Bad Gateway")
+
+        async def send(*a, **k):
+            return _storage_msg()
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", down)
+        monkeypatch.setattr(inl.download_manager, "download", lambda **kw: _coro(res))
+        monkeypatch.setattr(inl.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send)
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        # Telegram accepted the upload itself: the next try is instant.
+        assert inline_cache.get(URL, inl._key("video"))["file_id"] == "NEWVID"
+        assert "refused" not in inline_ctx.bot.captions[-1]
+
+    async def test_a_real_refusal_still_forgets_the_entry(self, inline_ctx, monkeypatch,
+                                                          no_sleep):
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from bot.services.downloader import DownloadResult
+        from telegram.error import BadRequest
+
+        inline_cache.put(URL, inl._key("video"), file_id="STALE", kind="video", title="T")
+
+        async def reject(**kw):
+            raise BadRequest("Wrong file identifier/http url specified")
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", reject)
+        monkeypatch.setattr(inl.download_manager, "download",
+                            lambda **k: _coro(DownloadResult(success=False, error="x",
+                                                             mode="video")))
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert inline_cache.get(URL, inl._key("video")) is None
+
+
+class TestInlinePublicCheckTimeout:
+    async def test_a_busy_pool_is_not_a_private_link(self, monkeypatch):
+        import threading
+
+        import bot.handlers.inline as inl
+
+        busy = threading.Event()
+
+        def stuck_in_the_pool(url):
+            busy.wait(10)
+
+        monkeypatch.setattr(inl, "check_public_url", stuck_in_the_pool)
+        monkeypatch.setattr(inl, "_PUBLIC_CHECK_TIMEOUT", 0.05, raising=False)
+        try:
+            assert await inl._is_public("https://youtu.be/abc") is True
+        finally:
+            busy.set()
+
+    async def test_a_private_link_is_still_refused(self, monkeypatch):
+        import bot.handlers.inline as inl
+        from bot.utils.safe_fetch import UnsafeURLError
+
+        def bad(url):
+            raise UnsafeURLError("private")
+
+        monkeypatch.setattr(inl, "check_public_url", bad)
+        assert await inl._is_public("http://127.0.0.1/") is False

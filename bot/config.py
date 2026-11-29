@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -133,6 +134,42 @@ CHAT_DAILY_DOWNLOADS: int = max(0, _env_int("CHAT_DAILY_DOWNLOADS", 10))
 # it, N throwaway channels gave 10N free downloads a day. Removing the bot from
 # a chat frees its slot. Chats added before this existed stay free.
 FREE_CHATS_PER_USER: int = max(0, _env_int("FREE_CHATS_PER_USER", 3))
+
+# Binance Pay (USDT) as a second way to buy packs, paid to the owner's personal
+# Pay ID and matched by a unique amount suffix. Off unless all three are set.
+# Money is integer 1e-8 units, never floats.
+BINANCE_PAY_ID: str = os.getenv("BINANCE_PAY_ID", "").strip()
+BINANCE_API_KEY: str = os.getenv("BINANCE_API_KEY", "").strip()
+BINANCE_API_SECRET: str = os.getenv("BINANCE_API_SECRET", "").strip()
+USDT_UNITS: int = 10**8
+
+
+def to_units(s: str) -> int:
+    """'1.0037' -> 100370000. Plain decimals only, at most 8 places."""
+    m = re.fullmatch(r"(\d+)(?:\.(\d{1,8}))?", (s or "").strip())
+    if not m:
+        raise ValueError(f"bad amount: {s!r}")
+    return int(m[1]) * USDT_UNITS + int((m[2] or "").ljust(8, "0"))
+
+
+def parse_usdt_packs(raw: str | None) -> tuple[tuple[int, int], ...]:
+    """'100:1,10000:50' -> ((100, 1e8), (10000, 50e8)); bad parts skipped."""
+    out: list[tuple[int, int]] = []
+    for part in (raw or "").split(","):
+        n, _, usdt = part.strip().partition(":")
+        try:
+            units = to_units(usdt)
+        except ValueError:
+            continue
+        if n.strip().isdigit() and int(n) > 0 and units > 0 and all(p[0] != int(n) for p in out):
+            out.append((int(n), units))
+    return tuple(sorted(out))
+
+
+BINANCE_PACKS: tuple[tuple[int, int], ...] = parse_usdt_packs(
+    os.getenv("BINANCE_PACKS", "100:1,10000:50"))
+BINANCE_ORDER_TTL_MIN: int = max(1, _env_int("BINANCE_ORDER_TTL_MIN", 20))
+BINANCE_POLL_SECONDS: int = max(30, _env_int("BINANCE_POLL_SECONDS", 45))
 # Accounts that have bought a pack get this many times the hourly limit and
 # go ahead of free users in the download queue.
 PAID_RATE_MULT: int = max(1, _env_int("PAID_RATE_MULT", 5))

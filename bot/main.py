@@ -147,9 +147,9 @@ async def cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Periodic temp file + session cleanup (keep disk/RAM free on small VPS)."""
     removed_sessions = sessions.cleanup_expired()
     # The file sweep walks the whole temp tree (running jobs' fragments too):
-    # on the housekeeping thread, not the event loop every handler shares.
-    removed_files = await asyncio.get_running_loop().run_in_executor(
-        _HOUSEKEEPING, _sweep_temp_files)
+    # off the event loop every handler shares, and off the housekeeping
+    # thread too, so a slow sweep can't make the heartbeat look stale.
+    removed_files = await asyncio.to_thread(_sweep_temp_files)
     if removed_sessions or removed_files:
         logger.info("Cleanup: %s sessions, %s temp files", removed_sessions, removed_files)
 

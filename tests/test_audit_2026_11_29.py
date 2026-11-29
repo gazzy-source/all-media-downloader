@@ -646,7 +646,7 @@ class TestWizardForumTopic:
 
 # B8 ----------------------------------------- blocking disk work off the loop
 class TestDiskWorkOffTheLoop:
-    async def test_temp_sweep_runs_on_the_housekeeping_thread(self, monkeypatch):
+    async def test_temp_sweep_runs_off_the_loop(self, monkeypatch):
         import threading
         from types import SimpleNamespace
 
@@ -1256,3 +1256,106 @@ class TestFfmpegArgsReachTheCommandLine:
         # A file cut at -fs is always over the send limit, so it is reported
         # as too big, never delivered as if it were complete.
         assert fs > dl.MAX_FILE_SIZE_BYTES
+
+
+class TestRound2Minor:
+    async def test_unknown_badrequest_on_fresh_swap_says_refused_and_keeps_the_file(
+            self, inline_ctx, monkeypatch, tmp_path, no_sleep):
+        import bot.handlers.download as hd
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from telegram.error import BadRequest
+
+        res = _result(tmp_path)
+
+        async def odd(**kw):
+            raise BadRequest("Bad Request: something unexpected")
+
+        async def send(*a, **k):
+            return _storage_msg()
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", odd)
+        monkeypatch.setattr(inl.download_manager, "download", lambda **kw: _coro(res))
+        monkeypatch.setattr(inl.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send)
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert "refused" in inline_ctx.bot.captions[-1] and no_sleep == []
+        assert inline_cache.get(URL, inl._key("video"))["file_id"] == "NEWVID"
+
+    async def test_unknown_badrequest_on_cache_hit_keeps_the_entry(
+            self, inline_ctx, monkeypatch, no_sleep):
+        import bot.handlers.inline as inl
+        from bot.services import inline_cache
+        from telegram.error import BadRequest
+
+        inline_cache.put(URL, inl._key("video"), file_id="GOOD", kind="video", title="T")
+
+        async def odd(**kw):
+            raise BadRequest("Bad Request: something unexpected")
+
+        monkeypatch.setattr(inline_ctx.bot, "edit_message_media", odd)
+        monkeypatch.setattr(inl.download_manager, "download",
+                            lambda **k: pytest.fail("not a file refusal: no download"))
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert "refused" in inline_ctx.bot.captions[-1]
+        assert inline_cache.get(URL, inl._key("video"))["file_id"] == "GOOD"
+
+    async def test_temp_sweep_is_not_on_the_heartbeat_thread(self, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+
+        import bot.main as main
+
+        where = []
+        monkeypatch.setattr(main, "_sweep_temp_files",
+                            lambda: (where.append(threading.current_thread().name), 0)[1])
+        await main.cleanup_job(SimpleNamespace())
+        assert where and not where[0].startswith("housekeeping")
+
+    async def test_admins_are_exempt_from_the_per_owner_waiting_cap(self, monkeypatch):
+        from bot.services import dl_queue
+
+        monkeypatch.setattr(dl_queue, "ADMIN_IDS", {1})
+        q = dl_queue.DownloadQueue(slots=1, max_waiting=40, max_waiting_per_owner=1)
+        gate = asyncio.Event()
+
+        async def busy():
+            await gate.wait()
+
+        tasks = [asyncio.ensure_future(q.run(busy, owner=1)) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        assert q.waiting == 2 and not any(t.done() for t in tasks)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    def test_prefs_readers_are_not_blocked_by_the_disk_write(self, tmp_path, monkeypatch):
+        import threading
+
+        from bot.services import user_prefs
+
+        user_prefs._reset_for_tests(tmp_path / "prefs.json")
+        user_prefs.set_pref(1, "mode", "video")
+        writing, release = threading.Event(), threading.Event()
+        real_fsync = user_prefs.os.fsync
+
+        def slow_fsync(fd):
+            writing.set()
+            release.wait(5)
+            real_fsync(fd)
+
+        monkeypatch.setattr(user_prefs.os, "fsync", slow_fsync)
+        t = threading.Thread(target=user_prefs.set_pref, args=(2, "mode", "audio"))
+        t.start()
+        try:
+            assert writing.wait(5)
+            got = []
+            reader = threading.Thread(target=lambda: got.append(user_prefs.get(1)))
+            reader.start()
+            reader.join(1)
+            assert got and got[0]["mode"] == "video", "get() waited for the fsync"
+        finally:
+            release.set()
+            t.join(5)
+        assert user_prefs.get(2)["mode"] == "audio"

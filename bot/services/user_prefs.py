@@ -29,6 +29,9 @@ _MAX_USERS = 20000
 
 _PATH: Path = DATA_DIR / "user_prefs.json"
 _lock = threading.Lock()
+# Writers queue here, so saves land in order; readers (get) only take _lock,
+# which is never held across the disk write and fsync.
+_write_lock = threading.Lock()
 _data: dict[str, dict[str, Any]] | None = None
 
 
@@ -61,14 +64,19 @@ def _load() -> dict[str, dict[str, Any]]:
 
 
 def _save(data: dict[str, dict[str, Any]]) -> bool:
-    if data is not _data:
+    return _save_text(json.dumps(data, ensure_ascii=False) if data is _data else "",
+                      data is _data)
+
+
+def _save_text(text: str, readable: bool) -> bool:
+    if not readable:
         logger.error("not saving user preferences: the file could not be read")
         return False
     tmp = _PATH.with_suffix(".tmp")
     try:
         _PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, ensure_ascii=False))
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())  # Premium records: survive a power cut
         os.replace(tmp, _PATH)
@@ -89,14 +97,17 @@ def set_pref(user_id: int, key: str, value: str) -> bool:
     """Set one preference. Unknown keys/values are refused (callback data is client-controlled)."""
     if key not in _ALLOWED or value not in _ALLOWED[key]:
         return False
-    with _lock:
-        data = _load()
-        row = data.pop(str(user_id), {})  # re-insert last: dict order = recency
-        row[key] = value
-        data[str(user_id)] = row
-        while len(data) > _MAX_USERS:
-            data.pop(next(iter(data)))
-        _save(data)
+    with _write_lock:
+        with _lock:
+            data = _load()
+            row = data.pop(str(user_id), {})  # re-insert last: dict order = recency
+            row[key] = value
+            data[str(user_id)] = row
+            while len(data) > _MAX_USERS:
+                data.pop(next(iter(data)))
+            readable = data is _data
+            text = json.dumps(data, ensure_ascii=False) if readable else ""
+        _save_text(text, readable)
     return True
 
 

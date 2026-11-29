@@ -75,7 +75,7 @@ Single-flight prevents duplicate concurrent work; a cache may serve a later requ
 
 Queued jobs can be withdrawn. Active cancellation is cooperative: download hooks/socket reads check cancellation, but a blocking native call, `curl_cffi` operation, or FFmpeg child may not stop immediately. A cancelled asyncio await does not guarantee its worker thread or child process stopped at that instant. Deadlines and systemd's stop timeout provide outer bounds, not resumability. Once an upload request is underway, cancellation is limited.
 
-Upload retries distinguish transient transport errors and Telegram `RetryAfter` from permanent rejections. Eligible media-format `BadRequest` cases can fall back to a document; unrelated permanent errors propagate. Retry count, backoff and timeout handling are implemented in the current send path; avoid changing them without focused regression tests. See tests around `_send_media_once` / `_send_media` before touching this behavior.
+Upload retries distinguish transient transport errors and Telegram `RetryAfter` from permanent rejections. Eligible media-format `BadRequest` cases can fall back to a document; unrelated permanent errors (for example `Forbidden` when the bot was blocked, or `ChatMigrated`) propagate without a second upload, and a flood wait on the last attempt fails at once instead of holding the upload slot through the wait. Retry count, backoff and timeout handling are implemented in the current send path; avoid changing them without focused regression tests. See tests around `_send_media_once` / `_send_media` before touching this behavior.
 
 ## Deployment and resource constraints
 

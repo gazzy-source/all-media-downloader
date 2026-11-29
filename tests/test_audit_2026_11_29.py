@@ -353,3 +353,290 @@ class TestInlinePublicCheckTimeout:
 
         monkeypatch.setattr(inl, "check_public_url", bad)
         assert await inl._is_public("http://127.0.0.1/") is False
+
+
+# B4 / B5 / B10 / B11 / B12 / B1 (DM) ------------------------------ download.py
+from tests.conftest import FakeCallbackQuery, FakeChat, FakeMessage  # noqa: E402
+
+
+def _video_result(tmp_path, name="clip.mp4"):
+    from bot.services.downloader import DownloadResult
+
+    f = tmp_path / name
+    f.write_bytes(b"v" * 2048)
+    return DownloadResult(success=True, files=[f], primary=f, title="Clip", mode="video",
+                          quality="720", file_size=2048, is_video=True)
+
+
+class TestPermanentErrorsDoNotReupload:
+    @pytest.mark.parametrize("kind", ["video", "image"])
+    async def test_forbidden_is_not_retried_as_a_document(self, tmp_path, kind):
+        from types import SimpleNamespace
+
+        import bot.handlers.download as hd
+        from bot.services.downloader import DownloadResult
+        from telegram.error import Forbidden
+
+        f = tmp_path / "x.bin"
+        f.write_bytes(b"z" * 100)
+        res = DownloadResult(success=True, files=[f], primary=f, title="T",
+                             is_video=kind == "video", is_image=kind == "image")
+        calls = []
+
+        class Bot:
+            async def send_chat_action(self, *a, **k):
+                return True
+
+            async def send_video(self, chat_id, **kw):
+                calls.append("video")
+                raise Forbidden("Forbidden: bot was blocked by the user")
+
+            async def send_photo(self, chat_id, **kw):
+                calls.append("photo")
+                raise Forbidden("Forbidden: bot was blocked by the user")
+
+            async def send_document(self, chat_id, **kw):
+                calls.append("document")
+                return SimpleNamespace()
+
+        with pytest.raises(Forbidden):
+            await hd._send_media_once(SimpleNamespace(bot=Bot()), 1, f, res, "", f.name)
+        assert calls == ["video" if kind == "video" else "photo"]
+
+    async def test_chat_migrated_is_not_retried_as_a_document(self, tmp_path):
+        from types import SimpleNamespace
+
+        import bot.handlers.download as hd
+        from telegram.error import ChatMigrated
+
+        res = _video_result(tmp_path)
+        calls = []
+
+        class Bot:
+            async def send_chat_action(self, *a, **k):
+                return True
+
+            async def send_video(self, chat_id, **kw):
+                calls.append("video")
+                raise ChatMigrated(-100999)
+
+            async def send_document(self, chat_id, **kw):
+                calls.append("document")
+
+        with pytest.raises(ChatMigrated):
+            await hd._send_media_once(SimpleNamespace(bot=Bot()), 1, res.primary, res, "",
+                                      res.primary.name)
+        assert calls == ["video"]
+
+
+class TestLastFloodWaitDoesNotSleep:
+    async def test_final_retry_after_fails_at_once(self, tmp_path, monkeypatch):
+        import bot.handlers.download as hd
+        from telegram.error import RetryAfter
+
+        res = _video_result(tmp_path)
+        slept = []
+
+        async def no_sleep(s):
+            slept.append(s)
+
+        async def flood(*a, **k):
+            raise RetryAfter(30)
+
+        monkeypatch.setattr(hd, "_sleep", no_sleep)
+        monkeypatch.setattr(hd, "_send_media_once", flood)
+        with pytest.raises(RetryAfter):
+            await hd._send_media_attempts(None, 1, res.primary, res, "", "x.mp4", None, 2,
+                                          silent=False, thread_id=None)
+        assert slept == [31], "waited between attempts only, not after the last one"
+
+
+class TestLinkOnlyPost:
+    @pytest.mark.parametrize("text", [
+        "www.youtube.com/watch?v=abcdefghijk",
+        "youtube.com/watch?v=abcdefghijk",
+        "https://youtu.be/abcdefghijk.",
+        "https://youtu.be/abcdefghijk!",
+        "https://youtu.be/a https://youtu.be/b.",
+    ])
+    def test_bare_and_punctuated_links_are_link_only(self, text):
+        import bot.handlers.download as hd
+
+        assert hd._is_link_only_post(FakeMessage(text=text, message_id=5))
+
+    @pytest.mark.parametrize("text", [
+        "Great talk: https://youtu.be/abcdefghijk",
+        "watch www.youtube.com/watch?v=abcdefghijk now",
+    ])
+    def test_commentary_is_kept(self, text):
+        import bot.handlers.download as hd
+
+        assert not hd._is_link_only_post(FakeMessage(text=text, message_id=5))
+
+
+class _ChannelFlow:
+    @pytest.fixture
+    def chan(self, fx, monkeypatch, tmp_path):
+        from types import SimpleNamespace
+
+        import bot.handlers.download as hd
+
+        outcomes = []
+
+        async def fake_download(**kw):
+            return _video_result(tmp_path, f"c{len(outcomes)}.mp4")
+
+        async def send(*a, **k):
+            out = outcomes.pop(0) if outcomes else None
+            if out == "unconfirmed":
+                return hd._DELIVERED_UNCONFIRMED
+            return SimpleNamespace(message_id=9, video=SimpleNamespace(file_id="V"),
+                                   audio=None, document=None, photo=None, animation=None)
+
+        async def public(*a, **k):
+            return False
+
+        monkeypatch.setattr(hd.download_manager, "download", fake_download)
+        monkeypatch.setattr(hd.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send)
+        monkeypatch.setattr(hd, "record_download", lambda *a, **k: None)
+        monkeypatch.setattr(hd.inline_cache, "get", lambda url, key: None)
+        monkeypatch.setattr(hd.inline_cache, "put", lambda *a, **k: None)
+        monkeypatch.setattr(hd, "_refuse_private_url", public)
+        monkeypatch.setattr(hd.rate_limiter, "allow", lambda uid: (True, 0))
+        monkeypatch.setattr(hd, "CHANNEL_REPLACE_LINK", True)
+        return outcomes
+
+    @staticmethod
+    def _post(fx, text):
+        from types import SimpleNamespace
+
+        fx.chat.type, fx.chat.id = "channel", -100300
+        msg = fx.msg(text)
+        msg.sender_chat = SimpleNamespace(id=-100300)
+        upd = fx.update(msg)
+        msg.from_user = None
+        upd.effective_user = None
+        return upd, msg
+
+
+class TestMultiLinkUnconfirmed(_ChannelFlow):
+    async def test_unconfirmed_upload_keeps_the_channel_post(self, fx, chan):
+        import bot.handlers.download as hd
+
+        chan[:] = ["sent", "unconfirmed"]
+        upd, msg = self._post(fx, "https://youtu.be/aaaaaaaaaaa https://youtu.be/bbbbbbbbbbb")
+        await hd.handle_message(upd, fx.ctx)
+        assert (-100300, msg.message_id) not in fx.ctx.bot.deletes
+
+    async def test_confirmed_uploads_replace_the_channel_post(self, fx, chan):
+        import bot.handlers.download as hd
+
+        chan[:] = ["sent", "sent"]
+        upd, msg = self._post(fx, "https://youtu.be/aaaaaaaaaaa https://youtu.be/bbbbbbbbbbb")
+        await hd.handle_message(upd, fx.ctx)
+        assert (-100300, msg.message_id) in fx.ctx.bot.deletes
+
+
+class TestDmDeliveredDuringShutdown:
+    async def test_wizard_delivery_drops_the_inflight_marker(self, fx, monkeypatch, tmp_path):
+        import bot.handlers.download as hd
+        from bot.services import inflight, jobs
+        from bot.services.session import DownloadSession
+
+        monkeypatch.setattr(inflight, "_PATH", tmp_path / "inflight.json")
+        monkeypatch.setattr(jobs, "SHUTTING_DOWN", False)
+        res = _video_result(tmp_path)
+
+        async def fake_download(**kw):
+            return res
+
+        async def send_then_shutdown(*a, **k):
+            jobs.shutdown_all()
+            from types import SimpleNamespace
+            return SimpleNamespace(message_id=9, video=SimpleNamespace(file_id="V"),
+                                   audio=None, document=None, photo=None, animation=None)
+
+        monkeypatch.setattr(hd.download_manager, "download", fake_download)
+        monkeypatch.setattr(hd.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send_then_shutdown)
+        monkeypatch.setattr(hd, "record_download", lambda *a, **k: None)
+        monkeypatch.setattr(hd.inline_cache, "get", lambda url, key: None)
+        s = DownloadSession(session_id="sD", user_id=42, chat_id=100,
+                            url="https://youtu.be/x", title="V", platform="YouTube",
+                            mode="video", quality="720")
+        q = FakeCallbackQuery(data="go:sD")
+        q.message = FakeMessage(chat=FakeChat(id=100), message_id=321)
+        await hd.execute_download(q, fx.ctx, s)
+        assert {"chat_id": 100, "message_id": 321} not in inflight.drain()
+
+
+class TestWizardForumTopic:
+    async def test_files_and_errors_go_to_the_topic(self, fx, monkeypatch, tmp_path):
+        import bot.handlers.download as hd
+        from bot.services.session import DownloadSession
+
+        res = _video_result(tmp_path)
+        seen = []
+
+        async def fake_download(**kw):
+            return res
+
+        async def send(context, chat_id, path, result, caption, reply_markup=None, **kw):
+            seen.append(kw.get("thread_id"))
+            from types import SimpleNamespace
+            return SimpleNamespace(message_id=9, video=SimpleNamespace(file_id="V"),
+                                   audio=None, document=None, photo=None, animation=None)
+
+        monkeypatch.setattr(hd.download_manager, "download", fake_download)
+        monkeypatch.setattr(hd.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send)
+        monkeypatch.setattr(hd, "record_download", lambda *a, **k: None)
+        monkeypatch.setattr(hd.inline_cache, "get", lambda url, key: None)
+        s = DownloadSession(session_id="sT", user_id=42, chat_id=-100200,
+                            url="https://youtu.be/x", title="V", platform="YouTube",
+                            mode="video", quality="720", thread_id=77)
+        q = FakeCallbackQuery(data="go:sT")
+        q.message = FakeMessage(chat=FakeChat(id=-100200, type="supergroup"), message_id=5)
+        await hd.execute_download(q, fx.ctx, s)
+        assert seen == [77]
+
+    async def test_cached_send_goes_to_the_topic(self, fx, monkeypatch):
+        import bot.handlers.download as hd
+        from bot.services.session import DownloadSession
+
+        monkeypatch.setattr(hd.inline_cache, "get",
+                            lambda url, key: {"kind": "video", "file_id": "F", "title": "V"})
+        monkeypatch.setattr(hd, "record_download", lambda *a, **k: None)
+        s = DownloadSession(session_id="sC", user_id=42, chat_id=-100200,
+                            url="https://youtu.be/x", title="V", platform="YouTube",
+                            mode="video", quality="720", thread_id=77)
+        q = FakeCallbackQuery(data="go:sC")
+        q.message = FakeMessage(chat=FakeChat(id=-100200, type="supergroup"), message_id=5)
+        await hd.execute_download(q, fx.ctx, s)
+        sends = [kw for name, _, kw in fx.ctx.bot.sent if name == "send_video"]
+        assert sends and sends[0].get("message_thread_id") == 77
+
+    async def test_start_url_flow_records_the_topic(self, fx, monkeypatch):
+        import bot.handlers.download as hd
+        from bot.services.downloader import MediaInfo
+        from bot.services.session import sessions
+
+        info = MediaInfo(url="u", title="My Video", platform="YouTube",
+                         has_video=True, has_audio=True, available_heights=[720])
+
+        async def fake_extract(url):
+            return info
+
+        async def public(*a, **k):
+            return False
+
+        monkeypatch.setattr(hd.download_manager, "extract_info", fake_extract)
+        monkeypatch.setattr(hd, "_refuse_private_url", public)
+        monkeypatch.setattr(hd.rate_limiter, "allow", lambda uid: (True, 0))
+        monkeypatch.setattr(hd, "AUTO_DOWNLOAD_GROUPS", False)
+        fx.chat.type, fx.chat.id = "supergroup", -100200
+        msg = fx.msg("https://youtu.be/x")
+        msg.is_topic_message, msg.message_thread_id = True, 77
+        await hd.start_url_flow(fx.update(msg), fx.ctx, "https://youtu.be/x")
+        assert sessions.get_for_user(42).thread_id == 77

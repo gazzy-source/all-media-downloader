@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Update
@@ -429,7 +430,7 @@ def _target_id(update: Update, context) -> int | None:
     args = getattr(context, "args", None) or []
     if args:
         raw = args[0].strip()
-        return int(raw) if raw.lstrip("-").isdigit() and raw != "-" else None
+        return int(raw) if re.fullmatch(r"-?[0-9]+", raw) else None  # "--5": usage
     reply = getattr(update.effective_message, "reply_to_message", None)
     if reply is not None:
         sender_chat = getattr(reply, "sender_chat", None)
@@ -439,8 +440,12 @@ def _target_id(update: Update, context) -> int | None:
             # channel is neither, and approving that channel would leave the
             # member's own allowance untouched: ask for the id instead.
             here = getattr(getattr(reply, "chat", None), "id", None)
-            if sender_chat.id == here or getattr(reply, "is_automatic_forward", False):
+            if sender_chat.id == here:
                 return sender_chat.id
+            if getattr(reply, "is_automatic_forward", False):
+                # A linked channel's post mirrored into its group: counted
+                # against the group (_actor_id), so that is what to approve.
+                return here
             return None
         if getattr(reply, "from_user", None) is not None:
             return reply.from_user.id

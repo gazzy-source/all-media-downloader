@@ -20,7 +20,12 @@ import time
 from collections import Counter
 from typing import Any, Awaitable, Callable
 
-from bot.config import MAX_CONCURRENT_DOWNLOADS, QUEUE_MAX_WAITING, QUEUE_MAX_WAITING_PER_USER
+from bot.config import (
+    ADMIN_IDS,
+    MAX_CONCURRENT_DOWNLOADS,
+    QUEUE_MAX_WAITING,
+    QUEUE_MAX_WAITING_PER_USER,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +120,7 @@ class DownloadQueue:
     ) -> Any:
         if len(self._waiting) >= self.max_waiting:
             raise QueueFull
-        if owner is not None and sum(
+        if owner is not None and owner not in ADMIN_IDS and sum(
                 1 for e in self._waiting if e[2] == owner) >= self.max_waiting_per_owner:
             raise QueueFull(OWNER_QUEUE_FULL_TEXT)
         entry = (0 if priority else 1, next(self._tickets), owner, time.monotonic())

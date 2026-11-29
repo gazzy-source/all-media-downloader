@@ -711,6 +711,12 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             emit_terminal(telemetry_id, "failure", **{"class": "transport"})
             await finish(_SWAP_BUSY_TEXT)
             return
+        if swapped == SWAP_REJECTED:
+            # Permanent, but not about the file: retrying won't help, and the
+            # entry stays for everyone else.
+            emit_terminal(telemetry_id, "failure", **{"class": "telegram_refused"})
+            await finish(_SWAP_REFUSED_TEXT)
+            return
         inline_cache.forget(url, _key(mode, url))  # Telegram refused it: fetch afresh below
     logger.info("inline cache miss — downloading %s", mode)
     emit(telemetry_id, "cache", outcome="miss", cache_hit="no", delivery="fresh_download")
@@ -839,7 +845,7 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             if STORAGE_CHAT_ID is None:
                 await _quiet_delete(context, chat, sent.message_id)  # not left in the admin's DM
             emit_terminal(telemetry_id, "failure", **{"class": "telegram_refused"})
-            await finish("❌ Telegram refused this file here. Tap <b>Open bot</b> to get it.")
+            await finish(_SWAP_REFUSED_TEXT)
             return
         if swapped in (SWAP_OK, SWAP_UNCONFIRMED):
             quota.count(user_id)  # delivered: count before any bookkeeping can fail
@@ -870,6 +876,11 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             emit_terminal(telemetry_id, "failure", **{"class": "transport"})
             await finish(_SWAP_BUSY_TEXT)
             return
+        if swapped == SWAP_REJECTED:
+            state["done"] = False
+            emit_terminal(telemetry_id, "failure", **{"class": "telegram_refused"})
+            await finish(_SWAP_REFUSED_TEXT)
+            return
         record_download(user_id, url, title, platform, mode, INLINE_QUALITY, True, file_size=size)
         emit_terminal(telemetry_id, "success", total_ms=int((time.monotonic() - started) * 1000))
         logger.info("inline %s delivered in %.1fs (%s) [%s]: %s", mode,
@@ -898,10 +909,12 @@ SWAP_UNCONFIRMED = "unconfirmed"  # timed out every time: it most likely landed
 SWAP_REFUSED = "refused"  # Telegram rejected the FILE here
 SWAP_GONE = "gone"  # the inline card no longer exists
 SWAP_FAILED = "failed"  # flood control / network, still failing after retries
+SWAP_REJECTED = "rejected"  # another permanent BadRequest: not about the file
 _SWAP_ATTEMPTS = 3
 _SWAP_MAX_WAIT = 30.0  # longest flood wait honoured while the user watches the card
 _SWAP_BUSY_TEXT = ("⏳ Telegram is busy and the file could not be put here. "
                    "Send the link again in a minute.")
+_SWAP_REFUSED_TEXT = "❌ Telegram refused this file here. Tap <b>Open bot</b> to get it."
 _FILE_REJECTIONS = ("file", "wrong type", "identifier", "media", "http url", "web page")
 
 
@@ -955,7 +968,7 @@ async def _swap_in(context, imid: str, kind: str, file_id: str, title: str) -> s
                 logger.warning("Telegram refused the file in the inline card: %s", e)
                 return SWAP_REFUSED
             logger.warning("inline swap rejected: %s", e)
-            return SWAP_FAILED
+            return SWAP_REJECTED
         except NetworkError as e:
             logger.warning("inline swap: network error (attempt %s): %s", attempt, e)
             if last:

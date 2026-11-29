@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import itertools
 import logging
 import time
 from pathlib import Path
@@ -33,8 +34,8 @@ from bot.keyboards.menus import (
     quality_keyboard,
     subtitle_lang_keyboard,
 )
-from bot.services import activity, inline_cache, jobs, user_prefs
-from bot.services.dl_queue import download_queue
+from bot.services import activity, inline_cache, jobs, quota, user_prefs
+from bot.services.dl_queue import QueueFull, download_queue
 from bot.services.upload_gate import UploadCancelled, upload_gate
 from bot.utils import redact
 from bot.utils.texts import (
@@ -92,7 +93,34 @@ def _is_auto_chat(update: Update) -> bool:
 
 
 def _actor_id(update: Update) -> int | None:
-    """User id, or channel id when the post has no from-user."""
+    """
+    Who a download belongs to (and is counted against): the sender, or the
+    chat a message was sent as. Anonymous group admins, "send as channel"
+    posts and a linked channel's auto-forwards all carry a shared stand-in
+    user (GroupAnonymousBot, Channel_Bot, 777000) — keyed on that, every such
+    post everywhere would share one allowance.
+
+    In a group, only the group itself (anonymous admins) or its linked
+    channel (automatic forwards, a flag only Telegram sets) is trusted as the
+    sender. A member posting "as" one of their own channels has no account:
+    keyed on that channel, every throwaway channel would be a fresh free
+    allowance; keyed on the group, they would spend the group's downloads
+    or ride its /approvefree. Telegram shows no person behind such a post,
+    so it is not downloaded (None).
+    """
+    msg = update.effective_message
+    chat = update.effective_chat
+    sender_chat = getattr(msg, "sender_chat", None) if msg is not None else None
+    sc_id = getattr(sender_chat, "id", None) if sender_chat is not None else None
+    if sc_id is not None:
+        if chat is None or chat.type in ("channel", "private") or sc_id == chat.id:
+            return sc_id
+        if getattr(msg, "is_automatic_forward", False):
+            # The linked channel's post, mirrored into its discussion group.
+            # Counted against the group: on the channel's own id, the post
+            # and its copy both took from the channel's daily cap.
+            return chat.id
+        return None
     user = update.effective_user
     if user:
         return user.id
@@ -100,6 +128,61 @@ def _actor_id(update: Update) -> int | None:
     if chat and chat.type == "channel":
         return chat.id
     return None
+
+
+# Out-of-downloads notices: once per account and chat per window, so a busy
+# group or channel isn't flooded with the same line (and a 5-link DM gets one
+# refusal, not five).
+_QUOTA_NOTICE_EVERY = {"channel": 6 * 3600.0, "private": 10.0}
+_QUOTA_NOTICE_DEFAULT = 600.0
+_last_quota_notice: dict[tuple[int, int], float] = {}
+
+
+async def _refuse_over_quota(context, chat, msg, account: int, *, reply_markup=None,
+                             exclude: "jobs.Job | None" = None) -> bool:
+    """
+    True (and says so) when `account` has no downloads left. Checked before
+    the hourly limit, so a refusal doesn't use up an hourly slot. Its jobs
+    already in progress count: twenty links at once with one download left
+    must not all start. `exclude`: the caller's own registered job.
+    """
+    if quota.can_download(account, active=jobs.active_for(account, exclude=exclude)):
+        return False
+    from bot.handlers.premium import refusal
+
+    private = chat.type == "private"
+    me = getattr(context.bot, "username", "") or ""
+    text, markup = refusal(account, user_id=account if private else None, private=private,
+                           bot_username=me)
+    now = time.monotonic()
+    key = (chat.id, account)
+    every = _QUOTA_NOTICE_EVERY.get(chat.type, _QUOTA_NOTICE_DEFAULT)
+    if now - _last_quota_notice.get(key, -every) < every:
+        return True
+    _last_quota_notice[key] = now
+    if len(_last_quota_notice) > 5000:
+        _last_quota_notice.pop(next(iter(_last_quota_notice)))
+    logger.info("download refused: %s is out of downloads", redact.uid(account))
+    try:
+        await msg.reply_text(text, parse_mode=ParseMode.HTML,
+                             reply_markup=markup if markup is not None else reply_markup,
+                             disable_web_page_preview=True)
+    except TelegramError:
+        pass
+    return True
+
+
+_cached_seq = itertools.count(1)
+
+
+def _reserve_cached(chat_id: int, account: int) -> "jobs.Job":
+    """
+    A job held while a cached file is re-sent, so jobs.active_for sees it.
+    Not under "dm:" (nothing to cancel: /cancel and the Cancel button skip it).
+    """
+    job = jobs.start(f"cached:{chat_id}:{next(_cached_seq)}", account)
+    job.cancellable = False
+    return job
 
 
 def _should_auto_download(update: Update) -> bool:
@@ -250,6 +333,8 @@ async def auto_download_flow(
     platform = platform_from_url(url)
     telemetry_id = new_job_id() if "youtube" in platform.lower() else ""
 
+    if await _refuse_over_quota(context, chat, msg, actor):
+        return False
     allowed, retry = rate_limiter.allow(actor)
     if not allowed and actor not in ADMIN_IDS:
         try:
@@ -307,13 +392,25 @@ async def auto_download_flow(
              cache_hit="yes", delivery="cached_swap", avoided_download="yes")
         is_chan = chat.type == "channel"
         title = _esc((hit.get("title") or "Media")[:100])
-        sent = await _send_cached(
-            context, chat.id, hit,
-            "" if is_chan else f"🎬 <b>{title}</b>\n⚡ Instant · All-Media Downloader",
-            reply_markup=None if is_chan else after_download_keyboard(
-                url, user_id=actor, private=chat.type == "private"),
-            url=url, key=repeat, thread_id=_thread_of(msg),
-        )
+        # Reserved while it is sent, like a download: five cached links with
+        # one download left must not all be delivered.
+        reserved = _reserve_cached(chat.id, actor)
+        try:
+            if await _refuse_over_quota(context, chat, msg, actor, exclude=reserved):
+                rate_limiter.refund(actor)  # nothing was sent
+                return False
+            sent = await _send_cached(
+                context, chat.id, hit,
+                "" if is_chan else f"🎬 <b>{title}</b>\n⚡ Instant · All-Media Downloader",
+                reply_markup=None if is_chan else after_download_keyboard(
+                    url, user_id=actor, private=chat.type == "private"),
+                url=url, key=repeat, thread_id=_thread_of(msg),
+            )
+            if sent is not None:
+                quota.count(actor)
+                reserved.counted = True
+        finally:
+            jobs.drop(reserved)
         if sent is not None:
             # Unconfirmed (timed out): not re-sent, but the link post stays —
             # if the media never arrived, the channel must not lose both.
@@ -332,6 +429,16 @@ async def auto_download_flow(
     status = await msg.reply_text(view.render(head), parse_mode=ParseMode.HTML,
                                   reply_markup=_CANCEL_KB if can_cancel else None)
     job = jobs.start(f"dm:{chat.id}:{status.message_id}", actor)
+    # Again, now that this job is registered: between the first check and
+    # here (awaits), another link of the same account may have started.
+    if not quota.can_download(actor, active=jobs.active_for(actor, exclude=job)):
+        jobs.drop(job)
+        rate_limiter.refund(actor)  # nothing will be downloaded
+        # Said through the throttled notice: five links with one download left
+        # get one refusal (groups and channels stay quiet), not one per link.
+        await _quiet_delete_msg(context, chat.id, status.message_id)
+        await _refuse_over_quota(context, chat, msg, actor)
+        return False
     if not can_cancel:
         job.cancellable = False
     on_progress, ticker = _progress_driver(
@@ -347,7 +454,7 @@ async def auto_download_flow(
 
     inflight_add(chat.id, status.message_id)
     try:
-        await context.bot.send_chat_action(chat.id, ChatAction.UPLOAD_DOCUMENT)
+        _chat_action(context, chat.id, ChatAction.UPLOAD_DOCUMENT)  # cosmetic: never fails the job
         queue_entered = time.monotonic()
         emit(telemetry_id, "queue", outcome="queue_enter")
         async def _queued_download():
@@ -361,7 +468,7 @@ async def auto_download_flow(
             job, download_queue,
             _queued_download,
             on_position=lambda n: on_progress(0, f"Queued — you're #{n} in line"),
-            priority=user_prefs.is_premium(actor),
+            priority=quota.is_paid(actor),
         )
     except asyncio.CancelledError:
         jobs.drop(job)
@@ -376,7 +483,11 @@ async def auto_download_flow(
     except Exception as e:
         jobs.drop(job)
         ticker.cancel()
-        logger.exception("auto download crashed")
+        if isinstance(e, QueueFull):
+            logger.warning("queue full: refused a download for %s", redact.uid(actor))
+            rate_limiter.refund(actor)  # nothing was downloaded
+        else:
+            logger.exception("auto download crashed")
         emit_terminal(telemetry_id, "failure", **{"class": classify_failure(str(e))})
         record_download(actor, url, "", platform, mode, quality, False, error=str(e))
         try:
@@ -504,6 +615,8 @@ async def auto_download_flow(
                     url, repeat, sent, result.title or "", result, mode, quality),
             )
             logger.info("Channel post handling: %s", outcome)
+            quota.count(actor)
+            job.counted = True  # in "used" now: no longer also active
         else:
             sent = await _send_media(
                 context, chat.id, path, result, caption, reply_markup=actions,
@@ -511,6 +624,10 @@ async def auto_download_flow(
                 cancel=job.event, on_reserved=lambda: setattr(job, "cancellable", False),
                 job_id=telemetry_id,
             )
+            # Counted the moment it's delivered: a later bookkeeping error
+            # must not turn a delivered file into an uncounted one.
+            quota.count(actor)
+            job.counted = True  # in "used" now: no longer also active
             _remember_upload(url, repeat, sent, result.title or "", result, mode, quality)
         record_download(
             actor, url, result.title or "", platform, mode, quality, True,
@@ -562,10 +679,18 @@ async def start_url_flow(
         await auto_download_flow(update, context, url)
         return
 
-    allowed, retry = rate_limiter.allow(user.id)
-    if not allowed and user.id not in ADMIN_IDS:
+    # Checked and counted like an auto download: an anonymous admin is the
+    # group, a member posting as their own channel has no account.
+    actor = _actor_id(update)
+    if actor is None:
+        return
+    if await _refuse_over_quota(context, chat, msg, actor,
+                                reply_markup=main_reply_keyboard()):
+        return
+    allowed, retry = rate_limiter.allow(actor)
+    if not allowed and actor not in ADMIN_IDS:
         await msg.reply_text(
-            rate_limit_text(retry, user.id),
+            rate_limit_text(retry, actor),
             parse_mode=ParseMode.HTML,
             reply_markup=main_reply_keyboard(),
         )
@@ -601,7 +726,7 @@ async def start_url_flow(
 
     heartbeat = asyncio.create_task(_analysing_heartbeat())
     try:
-        await context.bot.send_chat_action(chat.id, ChatAction.TYPING)
+        _chat_action(context, chat.id, ChatAction.TYPING)  # cosmetic: never fails the job
         # Bounded: a flaky connection used to leave this running for minutes
         # (254s seen in production) with the user simply waiting.
         info = await asyncio.wait_for(
@@ -622,12 +747,12 @@ async def start_url_flow(
             await msg.reply_text(
                 body, parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard()
             )
-        rate_limiter.refund(user.id)
+        rate_limiter.refund(actor)
         return
     except Exception as e:
         emit_terminal(telemetry_id, "failure", **{"class": classify_failure(str(e))})
         logger.exception("extract_info failed")
-        rate_limiter.refund(user.id)
+        rate_limiter.refund(actor)
         from bot.services.downloader import DownloadManager
 
         friendly = DownloadManager._friendly_error(str(e))
@@ -672,6 +797,7 @@ async def start_url_flow(
         user_id=user.id,
         chat_id=chat.id,
         url=url,
+        account=actor if actor != user.id else None,
         telemetry_id=telemetry_id,
         title=info.title,
         platform=info.platform,
@@ -933,16 +1059,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except TelegramError:
             pass
         return
-    if query.data.startswith(("pref:", "prem:")):
+    if query.data.startswith(("pref:", "prem:", "pay:", "bnb:")):
         # Answered first, or Telegram keeps a spinner on the tapped button.
         try:
             await query.answer()
         except TelegramError:
             pass
-        from bot.handlers import premium, start
+        from bot.handlers import binance, premium, start
 
-        handler = start.handle_pref_callback if query.data.startswith("pref:") \
-            else premium.handle_premium_callback
+        handler = (start.handle_pref_callback if query.data.startswith("pref:")
+                   else binance.handle_callback if query.data.startswith("bnb:")
+                   else premium.handle_premium_callback)
         await handler(update, context)
         return
     # Answer exactly once, right away — every later query.answer() would raise
@@ -1028,7 +1155,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "cancel":
         sessions.remove(sid)
-        rate_limiter.refund(session.user_id)  # nothing was downloaded
+        rate_limiter.refund(_session_account(session))  # nothing was downloaded
         await _safe_edit(query, "❌ Cancelled.")
         return
 
@@ -1282,6 +1409,30 @@ def _session_header(session: DownloadSession) -> str:
     )
 
 
+def _session_account(session: DownloadSession) -> int:
+    """Who a wizard download is checked and counted against."""
+    return session.account if session.account is not None else session.user_id
+
+
+async def _refuse_menu(query, context, session: DownloadSession) -> None:
+    """Out of downloads at the moment a menu choice was made."""
+    from bot.handlers.premium import refusal
+
+    account = _session_account(session)
+    sessions.remove(session.session_id)
+    rate_limiter.refund(account)  # nothing was downloaded
+    # The wizard also runs in groups when auto-download is off: the balance
+    # and pay buttons belong in private only.
+    private = session.chat_id == session.user_id == account
+    text, markup = refusal(account, user_id=account if private else None,
+                           private=private,
+                           bot_username=getattr(context.bot, "username", "") or "")
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except TelegramError:
+        pass
+
+
 async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: DownloadSession) -> None:
     # Guard against a double-tapped button. Handlers run as tasks on one loop,
     # so this check-and-set is atomic between awaits — the second callback sees
@@ -1290,6 +1441,12 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
         logger.info("Ignoring duplicate start for session %s", session.session_id)
         return
     session.started = True
+    account = _session_account(session)
+    # Again here, not only when the link was sent: menus opened while
+    # downloads were left would otherwise all still work afterwards.
+    if not quota.can_download(account, active=jobs.active_for(account)):
+        await _refuse_menu(query, context, session)
+        return
 
     mode = session.mode or "video"
     quality = session.quality or "720"
@@ -1365,12 +1522,24 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
         # Fetched before (by anyone, inline or not) at this exact quality:
         # Telegram already has the file, so this is instant.
         title = _esc((hit.get("title") or session.title or "Media")[:100])
-        sent = await _send_cached(
-            context, chat_id, hit,
-            f"🎬 <b>{title}</b>\n⚡ Instant · All-Media Downloader",
-            reply_markup=after_download_keyboard(session.url, user_id=session.user_id),
-            url=session.url, key=repeat,
-        )
+        # Reserved while it is sent: other menus of this account see it.
+        reserved = _reserve_cached(chat_id, account)
+        try:
+            if not quota.can_download(account, active=jobs.active_for(account,
+                                                                      exclude=reserved)):
+                await _refuse_menu(query, context, session)
+                return
+            sent = await _send_cached(
+                context, chat_id, hit,
+                f"🎬 <b>{title}</b>\n⚡ Instant · All-Media Downloader",
+                reply_markup=after_download_keyboard(session.url, user_id=session.user_id),
+                url=session.url, key=repeat,
+            )
+            if sent is not None:
+                quota.count(account)
+                reserved.counted = True
+        finally:
+            jobs.drop(reserved)
         if sent is not None:
             record_download(session.user_id, session.url, session.title, session.platform,
                             mode, quality, True)
@@ -1385,7 +1554,13 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
 
     inflight_add(chat_id, query.message.message_id)
     # Registered only now: every return above would otherwise leak the job.
-    job = jobs.start(f"dm:{chat_id}:{query.message.message_id}", session.user_id)
+    job = jobs.start(f"dm:{chat_id}:{query.message.message_id}", account)
+    if not quota.can_download(account, active=jobs.active_for(account, exclude=job)):
+        # Another menu of the same user took the last download meanwhile.
+        jobs.drop(job)
+        inflight_remove(chat_id, query.message.message_id)
+        await _refuse_menu(query, context, session)
+        return
     job.on_cancel = _cancelled
     ticker.start()
     try:  # ✖ Cancel straight away, not only after the first progress event
@@ -1394,7 +1569,7 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
     except TelegramError:
         pass
     try:
-        await context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+        _chat_action(context, chat_id, ChatAction.UPLOAD_DOCUMENT)  # cosmetic: never fails the job
         queue_entered = time.monotonic()
         emit(session.telemetry_id, "queue", outcome="queue_enter")
         async def _queued_download():
@@ -1410,7 +1585,7 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
             job, download_queue,
             _queued_download,
             on_position=lambda n: on_progress(0, f"Queued — you're #{n} in line"),
-            priority=user_prefs.is_premium(session.user_id),
+            priority=quota.is_paid(account),
         )
     except asyncio.CancelledError:
         if not job.cancelled:
@@ -1424,7 +1599,12 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
     except Exception as e:
         jobs.drop(job)
         ticker.cancel()
-        logger.exception("download crashed")
+        if isinstance(e, QueueFull):
+            logger.warning("queue full: refused a download for %s",
+                           redact.uid(session.user_id))
+            rate_limiter.refund(account)  # nothing was downloaded
+        else:
+            logger.exception("download crashed")
         emit_terminal(session.telemetry_id, "failure", **{"class": classify_failure(str(e))})
         record_download(
             session.user_id,
@@ -1562,6 +1742,8 @@ async def execute_download(query, context: ContextTypes.DEFAULT_TYPE, session: D
                 cancel=job.event, on_reserved=lambda: setattr(job, "cancellable", False),
                 job_id=session.telemetry_id,
             )
+            quota.count(account)  # delivered: count before any bookkeeping
+            job.counted = True  # in "used" now: no longer also active
             _remember_upload(session.url, repeat, sent, result.title or session.title,
                              result, mode, quality)
             if result.subtitle_file and result.subtitle_file.exists() and mode == "video_subs":
@@ -1651,6 +1833,8 @@ async def _replace_channel_post(
     way.
     """
     sent = await _send_media(context, chat_id, path, result, caption="", reply_markup=None)
+    if sent is _DELIVERED_UNCONFIRMED:
+        return "sent"  # maybe never arrived: the channel must not lose the link too
     if remember is not None:
         remember(sent)
     if await _try_delete(context, chat_id, source_message_id):
@@ -1770,9 +1954,12 @@ async def _send_media_attempts(context, chat_id, path, result, caption, filename
                 # The whole request went out and only Telegram's answer timed
                 # out: it has most likely posted the file already. Re-sending
                 # would post it twice in the user's chat (as _send_cached
-                # assumes). A private storage upload passes duplicate_ok: it
-                # needs the file_id, and a second copy there is harmless.
-                raise last_err
+                # assumes). Reported as delivered-unconfirmed, like the cached
+                # path: it counts as a download, and the user isn't told
+                # "upload failed" for a file they got. A private storage upload
+                # passes duplicate_ok: it needs the file_id, and a second copy
+                # there is harmless.
+                return _DELIVERED_UNCONFIRMED
             if attempt < attempts:
                 await _sleep(2 * attempt)
                 # Retry the SAME media send — switching upload type mid-retry

@@ -24,6 +24,9 @@ class Job:
         self.event = threading.Event()
         self.started = False  # has a download slot (no longer just queued)
         self.cancellable = True  # False once the file is being sent
+        # Set when quota.count() ran for it: from then on it is in "used", so
+        # counting it as active as well would refuse the account's next link.
+        self.counted = False
         self.task: asyncio.Future | None = None
         self.on_cancel: Callable[[], Awaitable[None]] | None = None
 
@@ -53,8 +56,20 @@ def shutdown_all() -> int:
 
 def start(key: str, owner: int) -> Job:
     job = Job(key, owner)
+    if SHUTTING_DOWN:
+        # Application.stop() still runs updates already fetched; one that
+        # starts a download now would run past systemd's stop timeout and be
+        # killed. Stopped at once instead: its message stays registered, so
+        # the next start tells the user "Interrupted".
+        job.event.set()
     _JOBS[key] = job
     return job
+
+
+def active_for(owner: int, exclude: Job | None = None) -> int:
+    """Jobs of this owner in progress (queued, downloading or sending), not yet counted."""
+    return sum(1 for j in list(_JOBS.values())
+               if j.owner == owner and j is not exclude and not j.counted)
 
 
 def get(key: str) -> Job | None:

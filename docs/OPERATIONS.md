@@ -29,11 +29,29 @@ Use the repository's normal reviewed Git update process and deploy an exact know
 
 Do not restart Docker, WARP, Kuma, networking, or unrelated VM services to deploy a bot-only change. If a side service is the actual fault, inspect its dependents and current state before acting.
 
+## Egress firewall (required)
+
+The bot's private-address guard (`bot/utils/deadline.py`) checks Python socket connects only, including yt-dlp's fragment workers. libcurl (impersonated requests for every non-YouTube host), ffmpeg and DNS rebinding go around it, so the host firewall is the control that actually keeps a crafted link away from loopback, the Docker bridge, the cloud metadata address and the tailnet. **Do not run the bot without it.** Docker Compose deployments get no equivalent.
+
+- `deploy/mediabot-egress.sh` builds an owner-matched `MEDIABOT_EGRESS` chain for the bot user. It allows DNS to `127.0.0.53`/`127.0.0.54` (UDP and TCP 53) and the host-local endpoints in `ALLOW_LOCAL` (default WARP SOCKS `127.0.0.1:40000` and the PO-token provider `127.0.0.1:4416`). It rejects `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `0/8`, `224/4`, broadcast and the host's own addresses. For IPv6 it rejects `::1`, `fc00::/7`, `fe80::/10`, multicast, IPv4-mapped and NAT64. It fails closed: if a rule fails, the chain rejects everything. `BOT_USER` (default `mediabot`) selects the user.
+- `deploy/systemd/mediabot-egress.service` runs it at boot, before the bot.
+- The VM's live chain predates this copy and has the same allow list and inward IPv4/IPv6 ranges, but not the host-local, broadcast, multicast, mapped and NAT64 rejects. The repository version has not been applied on the VM yet. To apply it:
+
+  ```bash
+  sudo install -m 755 deploy/mediabot-egress.sh /usr/local/sbin/mediabot-egress
+  sudo install -m 644 deploy/systemd/mediabot-egress.service /etc/systemd/system/
+  sudo systemctl daemon-reload && sudo systemctl enable mediabot-egress && sudo systemctl restart mediabot-egress
+  sudo iptables -S MEDIABOT_EGRESS; sudo ip6tables -S MEDIABOT_EGRESS
+  ```
+
+  Then check that the bot still reaches Telegram, WARP and the PO-token provider, and that `sudo -u mediabot curl -m 5 http://169.254.169.254/` is refused.
+- Residual risk: with `PROXY` set, libcurl connects only to the WARP SOCKS port, which the chain allows, so the chain never sees the real destination. Whether `warp-svc` will connect to private targets has not been verified. The in-process checks cover Python sockets (including the SOCKS destination) and refuse a curl response whose connected address is private. With a direct connection, though, the request has already been sent by the time that check runs.
+
 ## WARP memory guard
 
 **[M] 2026-11-21:** `warp-svc` 2026.7.1377.0 grew to about 690 MB (260 MB RSS + 433 MB swap) after 8.5 days. On the 952 MB VM this caused swap thrash: swap-in of 5–8 MB/s, 54–70% CPU steal, a late heartbeat, and inline answers that expired ("Query is too old", with the picker spinning). Restarting WARP freed about 450 MB of swap and load fell from 9.5 to 1.0. **[E]** It grows about 70–80 MB/day; that figure comes from two data points only.
 
-`scripts/warp_memory_guard.sh` runs every 10 minutes (`warp-memory-guard.timer`) and logs one line per run. Above 300 MB (RSS + swap) it restarts WARP when the bot's heartbeat shows no queued or running downloads. Above 450 MB it waits up to 10 minutes for the bot to go idle, then restarts anyway. It restarts at most once an hour and checks the proxy afterwards. As a backstop, `deploy/warp-svc-memory.conf` caps the WARP cgroup at 450M RAM + 150M swap, so a sudden runaway kills only WARP, which `Restart=always` brings back.
+`scripts/warp_memory_guard.sh` runs every 10 minutes (`warp-memory-guard.timer`) and logs one line per run. Above 300 MB (RSS + swap) it restarts WARP when the bot's heartbeat `busy` count is 0 (no queued, running or uploading download, inline job or link being read; an older heartbeat without `busy` falls back to the queue numbers). Above 450 MB it waits up to 10 minutes for the bot to go idle, then restarts anyway. It restarts at most once an hour and checks the proxy afterwards. As a backstop, `deploy/warp-svc-memory.conf` caps the WARP cgroup at 450M RAM + 150M swap, so a sudden runaway kills only WARP, which `Restart=always` brings back.
 
 ```bash
 # install / update (run from the checkout)
@@ -93,7 +111,7 @@ sudo systemctl show all-media-downloader.service -p MemoryHigh -p MemoryMax -p C
 docker ps
 ```
 
-The health service may bind only to the Docker bridge interface, so use its configured private endpoint from a permitted host/network context rather than assuming loopback access.
+The health server binds `127.0.0.1` unless `HEALTH_BIND` is set; production sets it to the Docker bridge address in the `bot-health` unit (`deploy/harden_server.sh`). The health service may bind only to the Docker bridge interface, so use its configured private endpoint from a permitted host/network context rather than assuming loopback access.
 
 For a container, use `docker logs --since 30m <container>` after identifying it with `docker ps`. Avoid dumping environment variables or config files that may contain secrets. Useful local paths include `/opt/all-media-downloader/.env`, `data/`, and `temp/`; never copy secret values into tickets or docs.
 

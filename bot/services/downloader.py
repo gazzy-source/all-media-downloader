@@ -9,6 +9,7 @@ import importlib.util
 import logging
 import re
 import shutil
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -271,7 +272,29 @@ def _local_services() -> frozenset:
             out.add((p.hostname, p.port))
             if p.hostname == "localhost":  # connect() sees the address, not the name
                 out |= {("127.0.0.1", p.port), ("::1", p.port)}
+            else:
+                out |= _resolved(p.hostname, p.port)
     return frozenset(out)
+
+
+def _resolved(host: str, port: int) -> set[tuple[str, int]]:
+    """
+    A named service (docker-compose's bgutil-provider) at the addresses
+    connect() will see. Best effort: if it does not resolve, only the name is
+    allowed and the connect fails as before.
+    """
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host.split("%")[0])
+        return set()  # already an address
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return set()
+    return {(str(i[4][0]), port) for i in infos}
 
 
 def _drop_partials(opts: dict[str, Any]) -> None:

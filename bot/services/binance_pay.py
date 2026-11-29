@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 __all__ = ["UNITS", "to_units", "fmt_units", "enabled", "offers", "create_order",
            "pending_count", "BinanceError", "fetch_transactions", "poll_once",
-           "needs_poll", "credit_manually"]
+           "needs_poll", "credit_manually", "unannounced", "mark_announced"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS binance_orders (
@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS binance_orders (
 CREATE INDEX IF NOT EXISTS binance_orders_status ON binance_orders(status, user);
 CREATE TABLE IF NOT EXISTS binance_payments (
     transaction_id TEXT PRIMARY KEY, units INTEGER NOT NULL, currency TEXT,
-    tx_time REAL, payer TEXT, outcome TEXT, order_id TEXT, raw TEXT);
+    tx_time REAL, payer TEXT, outcome TEXT, order_id TEXT, raw TEXT,
+    reason TEXT, notified INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS binance_kv (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -80,6 +81,10 @@ def _connect() -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=FULL")  # paid records: survive a power cut
     con.executescript(_SCHEMA)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(binance_payments)")}
+    for name, ddl in (("reason", "TEXT"), ("notified", "INTEGER NOT NULL DEFAULT 0")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE binance_payments ADD COLUMN {name} {ddl}")
     return con
 
 
@@ -259,9 +264,11 @@ def _handle(row: dict, tx: str, units: int, t: float, now: float, supported: boo
         payer = str((row.get("payerInfo") or {}).get("binanceId", ""))
         con.execute("BEGIN IMMEDIATE")
         try:
-            con.execute("INSERT INTO binance_payments VALUES (?,?,?,?,?,?,?,?)",
+            con.execute("INSERT INTO binance_payments (transaction_id, units, currency, "
+                        "tx_time, payer, outcome, order_id, raw, reason) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
                         (tx, units, str(row.get("currency", "")).upper(), t, payer, outcome,
-                         o["id"] if o else None, json.dumps(row)))
+                         o["id"] if o else None, json.dumps(row), reason))
             if o is not None and reason != "already_paid":
                 con.execute("UPDATE binance_orders SET status=?, tx=? WHERE id=?",
                             (outcome, tx, o["id"]))
@@ -308,6 +315,32 @@ def needs_poll(now: float | None = None) -> bool:
             "AND expires>? LIMIT 1", (now - LATE_GRACE,)).fetchone() is not None
 
 
+def unannounced() -> list[dict]:
+    """Events (poll_once's shape) for payments not yet announced, oldest first."""
+    with closing(_connect()) as con:
+        rows = con.execute(
+            "SELECT p.*, o.user AS o_user, o.downloads AS o_downloads FROM binance_payments p "
+            "LEFT JOIN binance_orders o ON o.id = p.order_id "
+            "WHERE p.notified=0 AND p.outcome IN ('paid','review') "
+            "ORDER BY p.tx_time, p.rowid").fetchall()
+    out = []
+    for r in rows:
+        try:
+            shown = fmt_units(r["units"]) if r["units"] else str(json.loads(r["raw"]).get("amount", "0"))
+        except (ValueError, TypeError, AttributeError):
+            shown = fmt_units(r["units"] or 0)
+        out.append({"kind": r["outcome"], "user": r["o_user"], "downloads": r["o_downloads"],
+                    "order_id": r["order_id"], "tx": r["transaction_id"], "amount": shown,
+                    "reason": r["reason"] or ("matched" if r["outcome"] == "paid" else "unmatched"),
+                    "payer": r["payer"] or ""})
+    return out
+
+
+def mark_announced(tx: str) -> None:
+    with _write_lock, closing(_connect()) as con:
+        con.execute("UPDATE binance_payments SET notified=1 WHERE transaction_id=?", (tx,))
+
+
 def credit_manually(tx: str, user: int, downloads: int) -> dict:
     """Credit a payment parked for review. KeyError unknown tx, ValueError if done."""
     with _write_lock, closing(_connect()) as con:
@@ -325,7 +358,7 @@ def credit_manually(tx: str, user: int, downloads: int) -> dict:
         quota.add_pack(user, user, charge_id=f"binance:{tx}", stars=0, downloads=downloads)
         con.execute("BEGIN IMMEDIATE")
         try:
-            con.execute("UPDATE binance_payments SET outcome='manual' "
+            con.execute("UPDATE binance_payments SET outcome='manual', notified=1 "
                         "WHERE transaction_id=?", (tx,))
             if p["order_id"]:
                 con.execute("UPDATE binance_orders SET status='paid', tx=? WHERE id=? "

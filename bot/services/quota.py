@@ -91,7 +91,9 @@ CREATE TABLE IF NOT EXISTS chat_daily (
 CREATE TABLE IF NOT EXISTS chat_owner (
     id INTEGER PRIMARY KEY,
     owner INTEGER NOT NULL,
-    ts REAL NOT NULL
+    ts REAL NOT NULL,           -- when this adder's membership began (slot order)
+    active INTEGER NOT NULL,    -- 0 once the bot left; the row stays, for ordering
+    at REAL NOT NULL            -- Telegram time of the latest applied event
 );
 """
 
@@ -109,7 +111,8 @@ class _Ledger:
         self.charges: dict[str, dict[str, Any]] = {}  # charge_id -> row
         self.bought: dict[int, int] = {}  # account -> downloads of live charges
         self.daily: dict[int, tuple[str, int]] = {}  # chat account -> (UTC day, count)
-        self.owner: dict[int, tuple[int, float]] = {}  # chat -> (who added the bot, when)
+        # chat -> (who added the bot, since when, still in it?, last event time)
+        self.owner: dict[int, tuple[int, float, bool, float]] = {}
 
 
 _lock = threading.Lock()  # guards _ledger
@@ -125,7 +128,22 @@ def _connect() -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=FULL")  # paid records: survive a power cut
     con.executescript(_SCHEMA)
+    _migrate(con)
     return con
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """Bring a chat_owner table from an older build up to the current columns."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(chat_owner)")}
+    if "active" in cols and "at" in cols:
+        return
+    with con:
+        if "active" not in cols:
+            # Older builds deleted the row on removal: every row left is a live membership.
+            con.execute("ALTER TABLE chat_owner ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        if "at" not in cols:
+            con.execute("ALTER TABLE chat_owner ADD COLUMN at REAL NOT NULL DEFAULT 0")
+            con.execute("UPDATE chat_owner SET at = ts")
 
 
 def _load() -> _Ledger:
@@ -140,8 +158,8 @@ def _load() -> _Ledger:
                     led.approved.add(r["id"])
             for r in con.execute("SELECT id, day, n FROM chat_daily"):
                 led.daily[r["id"]] = (r["day"], r["n"])
-            for r in con.execute("SELECT id, owner, ts FROM chat_owner"):
-                led.owner[r["id"]] = (r["owner"], r["ts"])
+            for r in con.execute("SELECT id, owner, ts, active, at FROM chat_owner"):
+                led.owner[r["id"]] = (r["owner"], r["ts"], bool(r["active"]), r["at"])
             for r in con.execute("SELECT * FROM charges"):
                 led.charges[r["charge_id"]] = dict(r)
                 if not r["refunded"]:
@@ -188,12 +206,14 @@ def _chat_covered(led: _Ledger, chat: int) -> bool:
     before this existed) are free.
     """
     row = led.owner.get(chat)
-    if row is None:
-        return True
-    owner, ts = row
+    if row is None or not row[2]:
+        return True  # no adder known (added before this), or left and not re-added yet
+    owner, ts = row[0], row[1]
     if owner in ADMIN_IDS or owner in led.approved:
         return True
-    earlier = sum(1 for o, t in led.owner.values() if o == owner and t < ts)
+    # Their earliest chats are the free ones; the chat id breaks a tie.
+    earlier = sum(1 for c, (o, t, active, _) in led.owner.items()
+                  if active and o == owner and (t, c) < (ts, chat))
     return earlier < FREE_CHATS
 
 
@@ -391,30 +411,43 @@ def set_approved(account: int, approved: bool, by: int | None = None) -> None:
             (led.approved.add if approved else led.approved.discard)(account)
 
 
-def chat_added(chat: int, owner: int) -> None:
-    """The bot was added to `chat` by `owner` (first adder wins until it leaves)."""
+def _chat_event(chat: int, owner: int | None, active: bool, at: float) -> None:
+    """
+    Apply a membership change only if it is newer than the last one applied:
+    updates are handled concurrently, so "added" and "removed" can arrive out
+    of order. Rows are never deleted, only marked inactive.
+    """
     with _write_lock:
         with _lock:
-            if chat in _load().owner:
-                return
-        ts = time.time()
+            row = _load().owner.get(chat)
+        if row is not None and at < row[3]:
+            return  # stale event
+        if active:
+            if row is not None and row[2] and row[0] == owner:
+                return  # already in, same adder (e.g. promoted to admin)
+            new = (owner, at, True, at)
+        elif row is None:
+            return  # never knew it was here
+        else:
+            new = (row[0], row[1], False, at)
         with closing(_connect()) as con, con:
-            con.execute("INSERT OR IGNORE INTO chat_owner(id, owner, ts) VALUES(?,?,?)",
-                        (chat, owner, ts))
+            con.execute(
+                "INSERT INTO chat_owner(id, owner, ts, active, at) VALUES(?,?,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, ts = excluded.ts,"
+                " active = excluded.active, at = excluded.at",
+                (chat, new[0], new[1], 1 if new[2] else 0, new[3]))
         with _lock:
-            _load().owner.setdefault(chat, (owner, ts))
+            _load().owner[chat] = new
 
 
-def chat_removed(chat: int) -> None:
+def chat_added(chat: int, owner: int, at: float | None = None) -> None:
+    """The bot was added to `chat` by `owner` at Telegram time `at`."""
+    _chat_event(chat, owner, True, time.time() if at is None else at)
+
+
+def chat_removed(chat: int, at: float | None = None) -> None:
     """The bot left or was removed: the adder's free slot is free again."""
-    with _write_lock:
-        with _lock:
-            if chat not in _load().owner:
-                return
-        with closing(_connect()) as con, con:
-            con.execute("DELETE FROM chat_owner WHERE id = ?", (chat,))
-        with _lock:
-            _load().owner.pop(chat, None)
+    _chat_event(chat, None, False, time.time() if at is None else at)
 
 
 def approved_accounts() -> list[int]:

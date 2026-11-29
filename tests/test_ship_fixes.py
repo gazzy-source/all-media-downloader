@@ -201,6 +201,52 @@ class TestChatsPerAdder:
                 from_user=SimpleNamespace(id=who)))
 
         await prem.handle_my_chat_member(upd("left", "administrator"), SimpleNamespace())
-        assert quota._ledger.owner[-1005][0] == 42
+        assert quota._ledger.owner[-1005][0] == 42 and quota._ledger.owner[-1005][2]
         await prem.handle_my_chat_member(upd("administrator", "kicked"), SimpleNamespace())
-        assert -1005 not in quota._ledger.owner
+        assert not quota._ledger.owner[-1005][2], "marked inactive"
+
+    def test_out_of_order_events_keep_the_latest(self):
+        quota.chat_removed(-1006, at=200.0)  # unknown chat: ignored
+        quota.chat_added(-1006, 42, at=100.0)
+        quota.chat_removed(-1006, at=300.0)
+        quota.chat_added(-1006, 42, at=250.0)  # older than the removal: stale
+        assert not quota._ledger.owner[-1006][2]
+
+    def test_ties_have_a_stable_order(self):
+        for chat in (-1001, -1002, -1003, -1004):
+            quota.chat_added(chat, 42, at=500.0)  # same instant
+        covered = [quota.can_download(c) for c in (-1004, -1003, -1002, -1001)]
+        assert covered.count(True) == 3
+
+
+    def test_older_chat_owner_table_is_migrated(self, tmp_path):
+        import sqlite3
+
+        path = tmp_path / "old.sqlite3"
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE chat_owner (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL,"
+                    " ts REAL NOT NULL)")
+        con.executemany("INSERT INTO chat_owner VALUES(?,?,?)",
+                        [(-1001, 42, 1.0), (-1002, 42, 2.0), (-1003, 42, 3.0), (-1004, 42, 4.0)])
+        con.commit()
+        con.close()
+        quota._reset_for_tests(path)
+        assert quota.can_download(-1003) and not quota.can_download(-1004)
+        quota.chat_removed(-1001, at=10.0)
+        assert quota.can_download(-1004)
+
+
+class TestProxiedDestinations:
+    def test_socks_destination_is_checked(self):
+        import bot.services.downloader  # noqa: F401  (installs the guard)
+        from yt_dlp.socks import ProxyType, sockssocket
+
+        from bot.utils.deadline import PrivateAddressRefused, public_only
+
+        s = sockssocket()
+        s.setproxy(ProxyType.SOCKS5, "127.0.0.1", 40000)
+        try:
+            with public_only({("127.0.0.1", 40000)}), pytest.raises(PrivateAddressRefused):
+                s.connect(("169.254.169.254", 80))
+        finally:
+            s.close()

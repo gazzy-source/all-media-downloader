@@ -203,12 +203,15 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
         return
     old = getattr(cm.old_chat_member, "status", None)
     new = getattr(cm.new_chat_member, "status", None)
+    # Telegram's own time orders the events: handled concurrently, an "added"
+    # and a "removed" can be processed in the wrong order.
+    at = cm.date.timestamp() if getattr(cm, "date", None) else None
     try:
         if new in _IN and old not in _IN and cm.from_user:
-            await asyncio.to_thread(quota.chat_added, cm.chat.id, cm.from_user.id)
+            await asyncio.to_thread(quota.chat_added, cm.chat.id, cm.from_user.id, at)
             logger.info("added to chat %s by %s", cm.chat.id, cm.from_user.id)
         elif new in _OUT and old not in _OUT:
-            await asyncio.to_thread(quota.chat_removed, cm.chat.id)
+            await asyncio.to_thread(quota.chat_removed, cm.chat.id, at)
             logger.info("removed from chat %s", cm.chat.id)
     except Exception:  # noqa: BLE001 — bookkeeping only
         logger.exception("could not record a membership change for %s", cm.chat.id)

@@ -64,7 +64,7 @@ def test_disabled_without_keys(tmp_path):
 def test_amounts_unique_over_50_orders():
     units = {bp.create_order(u, 100)["units"] for u in range(1, 51)}
     assert len(units) == 50
-    assert all(U < x <= U + 990_000 for x in units)
+    assert all(U < x <= U + 4_990_000 for x in units)  # 0.0001-0.0499 suffix
 
 
 def test_second_tap_returns_the_same_open_order():

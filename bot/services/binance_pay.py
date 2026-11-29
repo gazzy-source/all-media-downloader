@@ -1,6 +1,6 @@
 """Binance Pay (USDT) orders: pay the owner's personal Pay ID, matched by amount.
 
-Each order carries a unique 0.0001-0.0099 USDT suffix so an incoming payment
+Each order carries a unique 0.0001-0.0499 USDT suffix so an incoming payment
 can be matched to exactly one buyer. Money is integer 1e-8 units, never floats.
 Tables live in the quota SQLite file. This module only creates orders;
 matching/polling and the Telegram flow are layered on top.
@@ -33,7 +33,8 @@ log = logging.getLogger(__name__)
 
 __all__ = ["UNITS", "to_units", "fmt_units", "enabled", "offers", "create_order",
            "pending_count", "BinanceError", "fetch_transactions", "poll_once",
-           "needs_poll", "credit_manually", "unannounced", "mark_announced", "pending_reviews"]
+           "needs_poll", "credit_manually", "unannounced", "mark_announced", "pending_reviews",
+           "pack_for_units"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS binance_orders (
@@ -50,6 +51,12 @@ CREATE TABLE IF NOT EXISTS binance_kv (k TEXT PRIMARY KEY, v TEXT);
 
 LATE_GRACE = 24 * 3600  # seconds a late payment is still honoured
 MAX_ORDERS_PER_USER = 5  # per LATE_GRACE window: a user cannot use up a pack's amounts
+# Amount suffix: 1..SUFFIX_MAX steps of 0.0001 USDT (0.0001-0.0499, at most +5%
+# on a 1 USDT pack). Four decimals only: more precision is not verified to be
+# accepted by Binance Pay. 499 amounts per pack, each held for its order's life
+# plus LATE_GRACE.
+SUFFIX_STEP = 10_000  # 0.0001 USDT in units
+SUFFIX_MAX = 499
 _write_lock = threading.Lock()
 _PAY_ID: str = config.BINANCE_PAY_ID
 _KEY: str = config.BINANCE_API_KEY
@@ -122,11 +129,17 @@ def create_order(user: int, downloads: int, now: float | None = None) -> dict:
             taken = {r[0] for r in con.execute(
                 "SELECT units FROM binance_orders WHERE expires>?", (now - LATE_GRACE,))}
             for _ in range(200):
-                units = units_base + randint(1, 99) * 10_000
+                units = units_base + randint(1, SUFFIX_MAX) * SUFFIX_STEP
                 if units not in taken:
                     break
-            else:
-                raise RuntimeError("busy")
+            else:  # nearly full: pick from what is left; "busy" only when none is
+                free = [units_base + s * SUFFIX_STEP for s in range(1, SUFFIX_MAX + 1)
+                        if units_base + s * SUFFIX_STEP not in taken]
+                if not free:
+                    log.warning("binance: every amount of the %s-download pack is reserved",
+                                downloads)
+                    raise RuntimeError("busy")
+                units = free[randint(0, len(free) - 1)]
             expires = now + config.BINANCE_ORDER_TTL_MIN * 60
             con.execute("INSERT INTO binance_orders (id, user, downloads, units, status, "
                         "created, expires) VALUES (?,?,?,?, 'pending', ?, ?)",
@@ -143,6 +156,12 @@ def _order(oid: str) -> dict | None:
     with closing(_connect()) as con:
         r = con.execute("SELECT * FROM binance_orders WHERE id=?", (oid,)).fetchone()
     return dict(r) if r else None
+
+
+def pack_for_units(units: int) -> int | None:
+    """The offer a USDT amount pays for: base <= units <= base + the largest suffix."""
+    hits = [n for n, base in offers() if base <= units <= base + SUFFIX_MAX * SUFFIX_STEP]
+    return hits[0] if len(hits) == 1 else None
 
 
 def pending_count(now: float | None = None) -> int:
@@ -290,7 +309,8 @@ def _handle(row: dict, tx: str, units: int, t: float, now: float, supported: boo
     return {"kind": outcome, "user": o["user"] if o else None,
             "downloads": o["downloads"] if o else None,
             "order_id": o["id"] if o else None, "tx": tx,
-            "amount": shown, "reason": reason}
+            "amount": shown, "reason": reason, "units": units,
+            "currency": str(row.get("currency", "")).upper()}
 
 
 def poll_once(fetch=fetch_transactions, now: float | None = None) -> list[dict]:
@@ -299,14 +319,17 @@ def poll_once(fetch=fetch_transactions, now: float | None = None) -> list[dict]:
     now_ms = int(now * 1000)
     with closing(_connect()) as con:
         cursor = _kv_get(con, "cursor_ms")
+        oldest = con.execute("SELECT MIN(created) FROM binance_orders "
+                             "WHERE expires>?", (now - LATE_GRACE,)).fetchone()[0]
     if cursor:
         cursor_ms = int(cursor)
+        if oldest:
+            # After an idle spell: nothing older than the oldest still-payable
+            # order can pay for one, so personal transfers in between are skipped.
+            cursor_ms = max(cursor_ms, min(now_ms, int(oldest * 1000)))
     else:
         # First run: only what happens from now on (plus the overlap, and back to
         # the oldest still-payable order) is ours; older personal transfers are not.
-        with closing(_connect()) as con:
-            oldest = con.execute("SELECT MIN(created) FROM binance_orders "
-                                 "WHERE expires>?", (now - LATE_GRACE,)).fetchone()[0]
         cursor_ms = min(now_ms, int(oldest * 1000)) if oldest else now_ms
     start = max(cursor_ms - _OVERLAP_MS, now_ms - _MAX_LOOKBACK_MS)
     found: dict[str, dict] = {}
@@ -351,7 +374,8 @@ def unannounced() -> list[dict]:
         out.append({"kind": r["outcome"], "user": r["o_user"], "downloads": r["o_downloads"],
                     "order_id": r["order_id"], "tx": r["transaction_id"], "amount": shown,
                     "reason": r["reason"] or ("matched" if r["outcome"] == "paid" else "unmatched"),
-                    "payer": r["payer"] or ""})
+                    "payer": r["payer"] or "", "units": r["units"] or 0,
+                    "currency": r["currency"] or ""})
     return out
 
 

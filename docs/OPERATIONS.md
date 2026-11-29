@@ -70,6 +70,18 @@ WARP also logs at DEBUG level, and the journal has no size cap; it was 3.9 GB on
   `sudo -u mediabot python3 -c "import sqlite3; c=sqlite3.connect('file:/opt/all-media-downloader/data/quota.sqlite3?mode=ro', uri=True); print(c.execute('select * from accounts order by used desc limit 20').fetchall()); print(c.execute('select account_id,payer_id,stars,downloads,refunded,datetime(ts,\"unixepoch\") from charges').fetchall())"`
 - `PAYWALL_ENABLED=0` keeps counting but blocks nobody, as an emergency switch.
 
+## Binance Pay
+
+An optional second way to buy packs: the buyer sends an exact USDT amount (a unique 0.0001-0.0099 suffix identifies the order) to the owner's personal Binance Pay ID; the bot polls the Pay history and credits the pack. Enabled only when all three required variables are set; otherwise there is no button, no job and no HTTP.
+
+- Required env: `BINANCE_PAY_ID`, `BINANCE_API_KEY`, `BINANCE_API_SECRET`. Optional: `BINANCE_PACKS` (`downloads:usdt,...`, only packs also sold for Stars), `BINANCE_ORDER_TTL_MIN` (default 20), `BINANCE_POLL_SECONDS` (default 45, minimum 30).
+- Create a **read-only** API key (no trading, no withdrawals) restricted to the VPS egress IP whitelist. Keep key and secret only in the service environment file, never in the repo.
+- Before go-live, make one small real transfer from another Binance account and confirm the pack is credited and the admin DM arrives.
+- Polling runs only while an order could still be paid and relies on a 5-minute re-scan overlap, so a restart or short outage does not lose payments (crediting is idempotent per transaction).
+- Payments that cannot be matched safely (wrong amount, late, duplicate, non-USDT) are DMed to `ADMIN_IDS` with the transaction id and reason. Credit one with `/binanceok <transactionId> <user id> [downloads]`.
+- Refunds are manual: `/refund <payer id>` takes the downloads back but never calls Telegram; send the USDT back yourself in Binance.
+- Risk: receiving personal C2C payments for goods can lead Binance to freeze or review the account. Keep volumes modest and be ready to answer compliance questions.
+
 ## Useful inspection commands
 
 ```bash

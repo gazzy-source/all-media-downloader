@@ -1020,16 +1020,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except TelegramError:
             pass
         return
-    if query.data.startswith(("pref:", "prem:", "pay:")):
+    if query.data.startswith(("pref:", "prem:", "pay:", "bnb:")):
         # Answered first, or Telegram keeps a spinner on the tapped button.
         try:
             await query.answer()
         except TelegramError:
             pass
-        from bot.handlers import premium, start
+        from bot.handlers import binance, premium, start
 
-        handler = start.handle_pref_callback if query.data.startswith("pref:") \
-            else premium.handle_premium_callback
+        handler = (start.handle_pref_callback if query.data.startswith("pref:")
+                   else binance.handle_callback if query.data.startswith("bnb:")
+                   else premium.handle_premium_callback)
         await handler(update, context)
         return
     # Answer exactly once, right away — every later query.answer() would raise

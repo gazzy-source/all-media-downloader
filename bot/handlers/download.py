@@ -434,21 +434,10 @@ async def auto_download_flow(
     if not quota.can_download(actor, active=jobs.active_for(actor, exclude=job)):
         jobs.drop(job)
         rate_limiter.refund(actor)  # nothing will be downloaded
-        if chat.type == "channel":
-            # A channel's notice stays throttled (one per 6 h), not one per post.
-            await _quiet_delete_msg(context, chat.id, status.message_id)
-            await _refuse_over_quota(context, chat, msg, actor)
-            return False
-        from bot.handlers.premium import refusal
-
-        private = chat.type == "private"
-        text, markup = refusal(actor, user_id=actor if private else None, private=private,
-                               bot_username=getattr(context.bot, "username", "") or "")
-        try:  # the progress message says why, instead of just vanishing
-            await status.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup,
-                                   disable_web_page_preview=True)
-        except TelegramError:
-            await _quiet_delete_msg(context, chat.id, status.message_id)
+        # Said through the throttled notice: five links with one download left
+        # get one refusal (groups and channels stay quiet), not one per link.
+        await _quiet_delete_msg(context, chat.id, status.message_id)
+        await _refuse_over_quota(context, chat, msg, actor)
         return False
     if not can_cancel:
         job.cancellable = False

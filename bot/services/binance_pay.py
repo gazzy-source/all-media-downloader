@@ -319,8 +319,11 @@ def poll_once(fetch=fetch_transactions, now: float | None = None) -> list[dict]:
     now_ms = int(now * 1000)
     with closing(_connect()) as con:
         cursor = _kv_get(con, "cursor_ms")
+        # Payable as of the last poll (or now, on a first run): after an outage
+        # longer than the grace, an on-time payment made back then still counts.
+        since = int(cursor) / 1000 if cursor else now
         oldest = con.execute("SELECT MIN(created) FROM binance_orders "
-                             "WHERE expires>?", (now - LATE_GRACE,)).fetchone()[0]
+                             "WHERE expires>?", (since - LATE_GRACE,)).fetchone()[0]
     if cursor:
         cursor_ms = int(cursor)
         if oldest:

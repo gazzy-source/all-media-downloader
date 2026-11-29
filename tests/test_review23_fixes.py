@@ -321,6 +321,17 @@ class TestIdleCursor:
         assert starts[0] == int(later * 1000) - bp._OVERLAP_MS
         assert [e["tx"] for e in events] == ["p1"] and events[0]["kind"] == "paid"
 
+    def test_outage_longer_than_the_grace_still_reads_an_on_time_payment(self):
+        a = bp.create_order(USER, 100, now=T0)
+        _set_cursor(int(T0 * 1000))  # polling stopped right after A was created
+        paid_a = _row("pa", a["units"], T0 + 60)  # on time, never polled
+        back = T0 + 30 * 3600  # polling was down for 30 h
+        bp.create_order(USER + 1, 100, now=back)  # B: still payable
+        starts = []
+        events = bp.poll_once(_recording([paid_a], starts), now=back + 120)
+        assert starts[0] <= int(T0 * 1000)
+        assert [e["tx"] for e in events] == ["pa"]
+
     def test_no_payable_order_keeps_the_cursor(self):
         _set_cursor(int(T0 * 1000))
         starts = []
@@ -437,8 +448,31 @@ class TestRefusalRefunds(_Flow):
         assert not await hd.auto_download_flow(fx.update(m), fx.ctx, URL)
         assert flow.downloads == [] and refunds == [USER]
         status = m.children[0]
-        assert status.edits and "100 downloads" in status.edits[-1][0]
-        assert not status.deleted
+        assert status.edits == [], "the progress message is removed, not edited"
+        assert [r[0] for r in m.replies[1:]] == [
+            prem.refusal(USER, user_id=None, private=False, bot_username="mediabot")[0]]
+
+    @pytest.mark.parametrize("chat_type", ["private", "supergroup"])
+    async def test_five_links_one_left_one_refusal(self, fx, flow, refunds, monkeypatch,
+                                                   chat_type):
+        use_up(USER, 99)
+
+        async def public(*a, **k):
+            await asyncio.sleep(0)  # all five pass the first check before any job exists
+            return False
+
+        monkeypatch.setattr(hd, "_refuse_private_url", public)
+        fx.chat.type = chat_type
+        fx.chat.id = USER if chat_type == "private" else GROUP
+        msgs = [fx.msg(URL) for _ in range(5)]
+        for i, m in enumerate(msgs):
+            m._next_id = 1000 + 10 * i  # distinct status messages, as in Telegram
+        out = await asyncio.gather(*(hd.auto_download_flow(fx.update(m), fx.ctx, URL)
+                                     for m in msgs))
+        assert sum(out) == 1 and len(refunds) == 4
+        said = [t for m in msgs for t, _ in m.replies if "used" in t]  # "used all" / "used your"
+        said += [t for m in msgs for c in m.children for t, _ in c.edits if "used" in t]
+        assert len(said) == 1, "one refusal, not one per link"
 
     async def test_channel_second_check_keeps_the_throttled_notice(self, fx, flow, refunds,
                                                                    monkeypatch):

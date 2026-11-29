@@ -255,6 +255,11 @@ def _finish_cover(state: dict, work_dir: Path) -> Path | None:
     return _telegram_cover(work_dir)
 
 
+from bot.utils.deadline import install_socks_guard  # noqa: E402
+
+install_socks_guard()
+
+
 def _local_services() -> frozenset:
     """Host-local endpoints a download thread may reach: the proxy, the PO-token provider."""
     out = set()

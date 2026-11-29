@@ -100,6 +100,54 @@ def _check_address(address) -> None:
         raise PrivateAddressRefused(str(e)) from None
 
 
+def check_destination(address) -> None:
+    """
+    The FINAL destination of a proxied connection (yt-dlp's SOCKS socket):
+    the plain connect only sees the proxy, which is allowed, so a redirect to
+    a private address through the proxy went unchecked. A host name is
+    resolved here and every address must be public.
+    """
+    allowed = getattr(_local, "public", None)
+    if allowed is None or not isinstance(address, tuple) or len(address) < 2:
+        return
+    host, port = str(address[0]), address[1]
+    from bot.utils.safe_fetch import UnsafeURLError, _require_global
+
+    try:
+        import ipaddress
+
+        ipaddress.ip_address(host.split("%")[0])
+        addrs = [host]
+    except ValueError:
+        try:
+            addrs = [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+        except OSError:
+            return  # unresolvable here; the proxy fails it too
+    try:
+        for a in addrs:
+            _require_global(str(a), host)
+    except UnsafeURLError as e:
+        raise PrivateAddressRefused(str(e)) from None
+
+
+def install_socks_guard() -> None:
+    """Idempotent: check the real destination in yt-dlp's SOCKS connect."""
+    try:
+        from yt_dlp.socks import sockssocket
+    except Exception:  # noqa: BLE001 - yt-dlp layout changed: the firewall still applies
+        return
+    orig = sockssocket.connect
+    if getattr(orig, "_dest_guard", False):
+        return
+
+    def connect(self, address):
+        check_destination(address)
+        return orig(self, address)
+
+    connect._dest_guard = True
+    sockssocket.connect = connect
+
+
 def _guarded(orig):
     if getattr(orig, "__name__", "") == "connect":
         def method(self, *args, **kwargs):

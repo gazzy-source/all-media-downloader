@@ -841,6 +841,10 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             emit_terminal(telemetry_id, "failure", **{"class": "telegram_refused"})
             await finish("❌ Telegram refused this file here. Tap <b>Open bot</b> to get it.")
             return
+        if swapped in (SWAP_OK, SWAP_UNCONFIRMED):
+            quota.count(user_id)  # delivered: count before any bookkeeping can fail
+            job.counted = True  # in "used" now: no longer also active
+            state["delivered"] = True
         # Cached only once Telegram has accepted it in a message (an invalid
         # file_id would make every later inline answer for this link fail as
         # a whole) — and only if it IS the promised quality, not a fallback.
@@ -866,9 +870,6 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             emit_terminal(telemetry_id, "failure", **{"class": "transport"})
             await finish(_SWAP_BUSY_TEXT)
             return
-        quota.count(user_id)  # delivered: count before any bookkeeping can fail
-        job.counted = True  # in "used" now: no longer also active
-        state["delivered"] = True
         record_download(user_id, url, title, platform, mode, INLINE_QUALITY, True, file_size=size)
         emit_terminal(telemetry_id, "success", total_ms=int((time.monotonic() - started) * 1000))
         logger.info("inline %s delivered in %.1fs (%s) [%s]: %s", mode,

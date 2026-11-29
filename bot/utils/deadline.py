@@ -225,6 +225,9 @@ def install_fragment_guard() -> None:
     current = getattr(fragment, "concurrent", None)
     if getattr(current, "_deadline_guard", False):
         return
+    if getattr(getattr(current, "futures", None), "ThreadPoolExecutor", None) is None:
+        logger.warning("yt-dlp fragment module changed: fragment threads are unguarded")
+        return
     futures = types.SimpleNamespace(**{k: getattr(concurrent.futures, k)
                                        for k in dir(concurrent.futures) if not k.startswith("__")})
     futures.ThreadPoolExecutor = _InheritingPool

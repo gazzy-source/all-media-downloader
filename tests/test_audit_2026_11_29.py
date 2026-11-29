@@ -467,6 +467,8 @@ class TestLinkOnlyPost:
     @pytest.mark.parametrize("text", [
         "Great talk: https://youtu.be/abcdefghijk",
         "watch www.youtube.com/watch?v=abcdefghijk now",
+        # extract_urls() reads only the scheme link here: the bare one is text
+        "https://youtu.be/aaaaaaaaaaa youtube.com/watch?v=bbbbbbbbbbb",
     ])
     def test_commentary_is_kept(self, text):
         import bot.handlers.download as hd
@@ -1038,3 +1040,129 @@ class TestLogsAndPins:
                 assert ">=" in r, "yt-dlp stays a floor: it must update weekly"
             else:
                 assert "==" in r or "<" in r, f"unbounded: {r}"
+
+
+# Review follow-ups ---------------------------------------------------------
+class TestCurlBehindTheProxy:
+    def test_the_allowed_proxy_passes_and_others_are_refused(self):
+        import bot.services.downloader  # noqa: F401
+        from curl_cffi import requests as cr
+
+        from bot.utils.deadline import deadline, public_only
+
+        def proxy(conn, stop):  # answers the absolute-URI request itself
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            finally:
+                conn.close()
+
+        srv, stop = _http_server(proxy)
+        port = srv.getsockname()[1]
+        via = f"http://127.0.0.1:{port}"
+        try:
+            with public_only({("127.0.0.1", port)}), deadline(20):
+                r = cr.Session().request("GET", "http://example.invalid/", proxy=via, timeout=5)
+            assert r.text == "ok"
+            with pytest.raises(cr.RequestsError):
+                with public_only(), deadline(20):
+                    cr.Session().request("GET", "http://example.invalid/", proxy=via, timeout=5)
+        finally:
+            stop.set()
+            srv.close()
+
+
+class TestYtDlpStillUsesThePatchedNames:
+    """Canaries: the weekly yt-dlp update must fail the suite if a guard stops applying."""
+
+    def test_fragment_pool(self):
+        import inspect
+
+        from yt_dlp.downloader import fragment
+
+        assert "concurrent.futures.ThreadPoolExecutor" in inspect.getsource(fragment)
+        assert getattr(fragment.concurrent, "_deadline_guard", False)
+
+    def test_ffmpeg_wait(self):
+        import inspect
+
+        import bot.services.downloader  # noqa: F401
+        from yt_dlp.downloader import external
+
+        src = inspect.getsource(external.FFmpegFD._call_downloader)
+        assert "Popen(" in src and "proc.wait()" in src
+        assert getattr(external.Popen, "_deadline_guard", False)
+
+    def test_curl_request(self):
+        import inspect
+
+        import bot.services.downloader  # noqa: F401
+        from curl_cffi import requests as cr
+        from yt_dlp.networking import _curlcffi
+
+        assert "session.request(" in inspect.getsource(_curlcffi.CurlCFFIRH._send)
+        assert getattr(cr.Session.request, "_deadline_guard", False)
+
+    def test_ffmpeg_byte_cap(self):
+        from bot.config import DOWNLOAD_MAX_BYTES
+        from bot.services.downloader import _base_opts
+
+        args = _base_opts(host="example.com")["external_downloader_args"]["ffmpeg_o"]
+        assert args == ["-fs", str(DOWNLOAD_MAX_BYTES)]
+
+
+class TestInlineCountsBeforeBookkeeping:
+    async def test_count_happens_before_the_storage_copy_is_deleted(
+            self, inline_ctx, monkeypatch, tmp_path):
+        import bot.handlers.download as hd
+        import bot.handlers.inline as inl
+
+        res = _result(tmp_path)
+        order = []
+        monkeypatch.setattr(inl.quota, "count", lambda uid: order.append("count"))
+
+        async def delete(context, chat, mid):
+            order.append("delete")
+
+        async def send(*a, **k):
+            return _storage_msg()
+
+        monkeypatch.setattr(inl, "_quiet_delete", delete)
+        monkeypatch.setattr(inl.download_manager, "download", lambda **kw: _coro(res))
+        monkeypatch.setattr(inl.download_manager, "cleanup_result_files", lambda r: None)
+        monkeypatch.setattr(hd, "_send_media", send)
+        await inl.handle_chosen_inline_result(
+            _update(chosen_inline_result=_chosen("vp:x")), inline_ctx)
+        assert order[:2] == ["count", "delete"]
+
+
+class TestInlineCacheUnreadableStaysUsable:
+    def test_placeholders_survive_in_memory_then_merge(self, tmp_path, monkeypatch):
+        import json
+        from pathlib import Path
+
+        from bot.services import inline_cache
+
+        path = tmp_path / "inline_cache.json"
+        path.write_text(json.dumps({"video|https://a": {"file_id": "F", "kind": "video",
+                                                         "t": 1.0}}), encoding="utf-8")
+        inline_cache._reset_for_tests(path)
+        real = Path.read_text
+        reads = []
+
+        def flaky(self, *a, **k):
+            if self == path:
+                reads.append(1)
+                raise OSError(5, "I/O error")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", flaky)
+        inline_cache.put_meta("placeholder_video_v4", "PH")
+        assert inline_cache.get_meta("placeholder_video_v4") == "PH", "no re-upload per query"
+        assert len(reads) == 1, "not re-read on every lookup"
+        inline_cache.flush()
+        monkeypatch.setattr(Path, "read_text", real)
+        inline_cache.put("https://b", "video", file_id="G", kind="video")
+        inline_cache.flush()
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert {"video|https://a", "meta|placeholder_video_v4"} <= set(saved)

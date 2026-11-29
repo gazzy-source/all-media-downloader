@@ -71,7 +71,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         logger.exception("could not create a Binance order for %s", user.id)
         await msg.reply_text("Couldn't start the payment. Please try again shortly.")
         return
-    await msg.reply_text(_order_text(order["units"]), parse_mode=ParseMode.HTML)
+    try:
+        await msg.reply_text(_order_text(order["units"]), parse_mode=ParseMode.HTML)
+    except TelegramError as e:
+        logger.warning("could not show the Binance order to %s: %s", user.id, e)
 
 
 async def _alert_error(context, exc: Exception) -> None:
@@ -112,18 +115,27 @@ async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     async with _poll_lock:
         try:
-            if not await asyncio.to_thread(binance_pay.needs_poll):
-                return
-            events = await asyncio.to_thread(binance_pay.poll_once)
+            if await asyncio.to_thread(binance_pay.needs_poll):
+                await asyncio.to_thread(binance_pay.poll_once)
         except Exception as e:  # noqa: BLE001 — BinanceError, NotSaved, sqlite3.Error, ...
             logger.warning("Binance poll failed: %s: %s", type(e).__name__, e)
             await _alert_error(context, e)
+        # Always, even after a failed poll: payments committed before the failure
+        # (or before a restart) are announced from the persisted state.
+        try:
+            events = await asyncio.to_thread(binance_pay.unannounced)
+        except Exception:  # noqa: BLE001
+            logger.exception("could not list unannounced Binance payments")
             return
         for ev in events:
             try:
                 await _announce(context, ev)
-            except Exception:  # noqa: BLE001 — one bad event must not drop the rest
+            except Exception:  # noqa: BLE001 — a broken chat must not block marking
                 logger.exception("could not announce Binance event %s", ev.get("tx"))
+            try:
+                await asyncio.to_thread(binance_pay.mark_announced, ev["tx"])
+            except Exception:  # noqa: BLE001
+                logger.exception("could not mark %s announced", ev.get("tx"))
 
 
 def _default_downloads(tx: str) -> int | None:
@@ -175,4 +187,4 @@ async def cmd_binanceok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             target, f"✅ <b>{_n(downloads)} downloads added.</b> Thank you for supporting "
                     "the bot!", parse_mode=ParseMode.HTML)
     except TelegramError:
-        pass
+        await msg.reply_text(f"(Could not message {target}; tell them yourself.)")

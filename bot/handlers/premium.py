@@ -82,7 +82,7 @@ def quota_text(user_id: int) -> str:
         "Packs never expire and stack. Buyers also skip ahead in the queue.\n"
         f"Channels are free, up to {_n(quota.CHAT_DAILY)} downloads a day.\n\n"
         + ("💳 Or pay in USDT with Binance Pay.\n\n" if binance_pay.enabled() else "")
-        + "<i>Payment is handled by Telegram. Help: /paysupport</i>"
+        + "<i>Stars payments are handled by Telegram. Help: /paysupport</i>"
     )
 
 

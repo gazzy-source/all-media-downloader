@@ -382,3 +382,36 @@ def test_credit_manually_refuses_other_account():
     assert _bought(8) == 0 and _bought(5) == 100
     with bp.closing(bp._connect()) as con:
         assert con.execute("SELECT outcome FROM binance_payments").fetchone()[0] == "review"
+
+
+def test_unannounced_lists_payments_until_marked():
+    o = bp.create_order(7, 100, now=T0)
+    bp.poll_once(_fetcher([_row("t1", o["units"], T0 + 60),
+                           _row("t2", 5 * U, T0 + 61)]), now=T0 + 120)
+    ev = bp.unannounced()
+    assert [(e["kind"], e["tx"], e["reason"], e["user"], e["downloads"]) for e in ev] == [
+        ("paid", "t1", "matched", 7, 100), ("review", "t2", "unmatched", None, None)]
+    assert ev[1]["amount"] == "5.0000"
+    bp.mark_announced("t1")
+    assert [e["tx"] for e in bp.unannounced()] == ["t2"]
+
+
+def test_manual_credit_is_not_announced():
+    bp.poll_once(_fetcher([_row("t2", 5 * U, T0 + 61)]), now=T0 + 120)
+    bp.credit_manually("t2", 7, 100)
+    assert bp.unannounced() == []
+
+
+def test_old_payments_table_gets_the_new_columns(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE binance_payments (transaction_id TEXT PRIMARY KEY, units INTEGER "
+                "NOT NULL, currency TEXT, tx_time REAL, payer TEXT, outcome TEXT, "
+                "order_id TEXT, raw TEXT)")
+    con.commit()
+    con.close()
+    bp._reset_for_tests(path)
+    quota._reset_for_tests(path, packs=((100, 100),))
+    assert bp.unannounced() == []

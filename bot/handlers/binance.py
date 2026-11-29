@@ -129,8 +129,11 @@ async def _tell_admins_ok(context, text: str) -> bool:
 async def _announce(context, ev: dict) -> bool:
     """Send an event's messages; True when it is safe to mark it announced."""
     tx, amount = _html(ev["tx"]), _html(ev["amount"])
+    # The payment's own currency: a review payment may be BUSD, BNB, ... and
+    # "5 USDT" for 5 BNB would mislead whoever credits it by hand.
+    currency = _html(ev.get("currency") or "?")
     if ev["kind"] == "paid":
-        await _tell_admins(context, f"💳 <code>{ev['user']}</code> paid {amount} USDT "
+        await _tell_admins(context, f"💳 <code>{ev['user']}</code> paid {amount} {currency} "
                                     f"for {_n(ev['downloads'])} downloads "
                                     f"(<code>{tx}</code>).")
         try:
@@ -150,7 +153,7 @@ async def _announce(context, ev: dict) -> bool:
     return await _tell_admins_ok(
         context,
         f"🔎 Binance payment needs a manual check{who}.\n"
-        f"Tx: <code>{tx}</code>\nAmount: {amount} USDT\nReason: {_html(ev['reason'])}\n"
+        f"Tx: <code>{tx}</code>\nAmount: {amount} {currency}\nReason: {_html(ev['reason'])}\n"
         f"Credit with: {credit}")
 
 

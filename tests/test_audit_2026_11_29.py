@@ -83,3 +83,38 @@ class TestRemovedChatHoldsSlot:
         assert "already has 3 free chats" in text
         assert "Remove me from one of them" not in text
         assert "7 days" in text
+
+
+# Binance review DM -------------------------------- the real currency is shown
+class TestBinanceReviewCurrency:
+    async def test_review_dm_shows_the_payment_currency(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import bot.handlers.binance as bh
+        import bot.handlers.premium as prem
+
+        monkeypatch.setattr(prem, "ADMIN_IDS", {1})
+        ctx = SimpleNamespace(bot=AsyncMock())
+        ev = {"kind": "review", "tx": "T1", "amount": "5.00", "reason": "unsupported",
+              "payer": "", "user": None, "downloads": None, "units": 500000000,
+              "currency": "BUSD"}
+        assert await bh._announce(ctx, ev)
+        text = ctx.bot.send_message.await_args.args[1]
+        assert "Amount: 5.00 BUSD" in text and "USDT" not in text
+
+    async def test_paid_dm_still_says_usdt(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import bot.handlers.binance as bh
+        import bot.handlers.premium as prem
+
+        monkeypatch.setattr(prem, "ADMIN_IDS", {1})
+        ctx = SimpleNamespace(bot=AsyncMock())
+        ev = {"kind": "paid", "tx": "T2", "amount": "1.0001", "reason": "matched",
+              "payer": "", "user": 42, "downloads": 100, "units": 100010000,
+              "currency": "USDT"}
+        assert await bh._announce(ctx, ev)
+        admin = [c.args[1] for c in ctx.bot.send_message.await_args_list if c.args[0] == 1]
+        assert any("paid 1.0001 USDT" in t for t in admin)

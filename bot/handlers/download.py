@@ -281,7 +281,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         for u, out in zip(batch, outcomes):
             if isinstance(out, BaseException):
                 logger.error(
-                    "auto download for %s raised", u[:80], exc_info=out
+                    "auto download for %s raised", redact.url(u, 80), exc_info=out
                 )
         msg = update.effective_message
         chat = update.effective_chat

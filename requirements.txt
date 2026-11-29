@@ -8,7 +8,10 @@ yt-dlp>=2026.8.19
 curl_cffi==0.15.0
 # YouTube PO-token provider plugin (needs a bgutil provider server running —
 # see docker-compose.yml). Lets yt-dlp download WITHOUT cookies.
-bgutil-ytdlp-pot-provider>=1.0.0
-python-dotenv>=1.0.1
+# Its major version must match the provider image pinned by digest there, so
+# a new major never arrives by itself (the dev venv runs 2.0.0, 2026-11-29).
+bgutil-ytdlp-pot-provider>=1.0.0,<3
+# Pinned to the versions the suite runs against (2026-11-29).
+python-dotenv==1.2.2
 # yt-dlp uses mutagen to embed thumbnails/metadata into audio files.
-mutagen>=1.47.0
+mutagen==1.48.1

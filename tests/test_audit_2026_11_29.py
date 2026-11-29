@@ -1016,3 +1016,25 @@ class TestPinterestProbeIsGuarded:
         monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
         assert media_detect._detect_via_ytdlp("https://www.pinterest.com/pin/1/") == "video"
         assert seen and seen[0] is not None
+
+
+# L5 / L4 ------------------------------------------------- logs and pins
+class TestLogsAndPins:
+    @pytest.mark.parametrize("rel", ["bot/services/downloader.py", "bot/handlers/download.py"])
+    def test_logged_urls_lose_their_query_string(self, rel):
+        import re
+
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        raw = re.findall(r"\b(?:url|u)\[:\d+\]", src)
+        assert not raw, f"log the URL through redact.url(), not raw: {raw}"
+
+    def test_dependencies_are_pinned_except_yt_dlp(self):
+        reqs = [line.split("#")[0].strip() for line in
+                (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()]
+        reqs = [r for r in reqs if r]
+        for r in reqs:
+            name = r.split("[")[0].split("=")[0].split(">")[0].split("<")[0]
+            if name == "yt-dlp":
+                assert ">=" in r, "yt-dlp stays a floor: it must update weekly"
+            else:
+                assert "==" in r or "<" in r, f"unbounded: {r}"

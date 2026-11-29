@@ -145,7 +145,7 @@ class TestExtractInfoSync:
         assert dl._YT_WINNER_META == 2
         assert dl._YT_WINNER_DL == 0
 
-    def test_youtube_bot_wall_stops_after_two_attempts(self, fake_ydl, monkeypatch):
+    def test_youtube_bot_wall_skips_to_rungs_that_can_beat_it(self, fake_ydl, monkeypatch):
         calls = []
         rotations = []
 
@@ -160,7 +160,9 @@ class TestExtractInfoSync:
         monkeypatch.setattr(FakeYDL, "extract_info", bot_wall)
         with pytest.raises(dl.yt_dlp.utils.DownloadError):
             dl._extract_info_sync("https://www.youtube.com/watch?v=abc")
-        assert len(calls) == 2, "do not burn the remaining clients after repeated IP-level denial"
+        # The other cookieless clients share the walled IP: only the rungs that
+        # can beat it (here android; no cookies configured) are still tried.
+        assert calls == ["visionos", "default", "android"], calls
         assert rotations == [], "direct requests must not trigger a global WARP reconnect"
 
     def test_bot_wall_retries_once_after_verified_warp_change(self, fake_ydl, monkeypatch):
@@ -180,7 +182,7 @@ class TestExtractInfoSync:
         with pytest.raises(dl.yt_dlp.utils.DownloadError):
             dl._extract_info_sync("https://www.youtube.com/watch?v=abc")
         assert rotations == [True]
-        assert len(calls) == 2
+        assert calls == ["visionos", "visionos", "android"], calls
 
     def test_meta_cache_hit_avoids_extract(self, fake_ydl, monkeypatch):
         url = "https://www.youtube.com/watch?v=cached"
@@ -377,7 +379,7 @@ class TestDownloadStrategyFallback:
             self._run("https://vimeo.com/123", set())
         assert calls["n"] == 1, "a permanent error must not burn every strategy"
 
-    def test_youtube_bot_wall_stops_after_two_attempts(self, fake_ydl, monkeypatch):
+    def test_youtube_bot_wall_skips_to_rungs_that_can_beat_it(self, fake_ydl, monkeypatch):
         calls = []
 
         def bot_wall(self, url, download=False):
@@ -391,7 +393,8 @@ class TestDownloadStrategyFallback:
         monkeypatch.setattr(FakeYDL, "extract_info", bot_wall)
         with pytest.raises(dl.yt_dlp.utils.DownloadError):
             self._run("https://www.youtube.com/watch?v=abc", set())
-        assert len(calls) == 2, "do not burn the remaining clients after repeated IP-level denial"
+        # Past the wall only android is left to try (no cookies; android_vr 403s).
+        assert calls == ["visionos", "default", "android"], calls
 
 
 class TestNonYtMetaTransportRetry:

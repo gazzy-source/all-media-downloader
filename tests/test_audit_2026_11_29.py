@@ -923,7 +923,7 @@ class TestCurlTransfersAreBounded:
         port = srv.getsockname()[1]
         started = time.monotonic()
         try:
-            with pytest.raises(Exception):
+            with pytest.raises(cr.RequestsError) as exc:
                 with deadline(2):
                     s = cr.Session()
                     r = s.request("GET", f"http://127.0.0.1:{port}/", stream=True,
@@ -931,6 +931,7 @@ class TestCurlTransfersAreBounded:
                     for _ in r.iter_content():
                         pass
             assert time.monotonic() - started < 10
+            assert exc.value.code == 28, "CURLE_OPERATION_TIMEDOUT: the total timeout fired"
         finally:
             stop.set()
             srv.close()
@@ -1078,6 +1079,7 @@ class TestYtDlpStillUsesThePatchedNames:
     def test_fragment_pool(self):
         import inspect
 
+        import bot.services.downloader  # noqa: F401  (installs the guards)
         from yt_dlp.downloader import fragment
 
         assert "concurrent.futures.ThreadPoolExecutor" in inspect.getsource(fragment)
@@ -1166,3 +1168,91 @@ class TestInlineCacheUnreadableStaysUsable:
         inline_cache.flush()
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert {"video|https://a", "meta|placeholder_video_v4"} <= set(saved)
+
+
+# Review round 2 ------------------------------------------------------------
+class TestGuardsSurviveLayoutChanges:
+    def test_missing_attributes_turn_a_guard_off_not_crash(self, caplog):
+        import logging
+        import types
+
+        from bot.utils import deadline as dl
+
+        caplog.set_level(logging.WARNING, logger="bot.utils.deadline")
+        assert dl.install_ffmpeg_guard(types.SimpleNamespace()) is False
+        assert dl.install_curl_guard(types.SimpleNamespace()) is False
+        assert dl.install_fragment_guard(types.SimpleNamespace()) is False
+        assert dl.install_socks_guard(types.SimpleNamespace()) is False
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) >= 4
+
+    def test_one_startup_line_lists_the_guards(self, caplog):
+        import logging
+
+        from bot.utils import deadline as dl
+
+        caplog.set_level(logging.INFO, logger="bot.utils.deadline")
+        state = dl.install_network_guards()
+        assert state == {"socks": True, "curl": True, "fragments": True, "ffmpeg": True}
+        lines = [r.getMessage() for r in caplog.records if "network guards:" in r.getMessage()]
+        assert lines == ["network guards: socks=on curl=on fragments=on ffmpeg=on"]
+
+    def test_fragment_shim_copies_only_what_fragment_uses(self):
+        import inspect
+        import re
+
+        import bot.services.downloader  # noqa: F401
+        from yt_dlp.downloader import fragment
+
+        used = set(re.findall(r"concurrent\.futures\.(\w+)", inspect.getsource(fragment)))
+        shim = {k for k in vars(fragment.concurrent.futures)}
+        assert used <= shim, f"fragment.py uses {used - shim}"
+        assert shim == {"ThreadPoolExecutor", "TimeoutError"}
+
+
+class TestFfmpegArgsReachTheCommandLine:
+    @pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs FFmpeg")
+    def test_rw_timeout_and_fs_are_in_ffmpegs_argv(self, monkeypatch, tmp_path):
+        import shutil
+
+        import yt_dlp
+        from yt_dlp.downloader import external
+
+        from bot.services.downloader import _base_opts
+
+        captured = []
+
+        class FakeProc:
+            def __init__(self, args, **kw):
+                captured.append(list(args))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def wait(self, timeout=None):
+                return 0
+
+        opts = _base_opts(host="example.com")
+        opts["ffmpeg_location"] = shutil.which("ffmpeg")
+        ydl = yt_dlp.YoutubeDL({**opts, "quiet": True})
+        fd = external.FFmpegFD(ydl, ydl.params)
+        monkeypatch.setattr(external, "Popen", FakeProc)
+        info = {"id": "x", "url": "http://example.com/x.m3u8", "protocol": "m3u8",
+                "ext": "mp4", "http_headers": {}}
+        fd._call_downloader(str(tmp_path / "o.mp4.part"), info)
+        argv = captured[0]
+        i = argv.index("-rw_timeout")
+        assert argv[i + 1] == "30000000" and i < argv.index("-i")
+        j = argv.index("-fs")
+        assert j > argv.index("-i")
+
+    def test_fs_never_truncates_below_a_sendable_size(self, monkeypatch):
+        import bot.services.downloader as dl
+
+        monkeypatch.setattr(dl, "DOWNLOAD_MAX_BYTES", 1000)
+        fs = int(dl._base_opts(host="example.com")["external_downloader_args"]["ffmpeg_o"][1])
+        # A file cut at -fs is always over the send limit, so it is reported
+        # as too big, never delivered as if it were complete.
+        assert fs > dl.MAX_FILE_SIZE_BYTES

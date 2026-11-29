@@ -2,7 +2,7 @@
 
 A self-hosted Telegram bot that guides a user through choosing a media mode and quality, downloads supported public media with `yt-dlp`, processes it with FFmpeg when needed, and sends the result back to the requesting chat. `yt-dlp` supports many sites; availability depends on each site's current behavior and access controls.
 
-The project is a small, single-node production application, not a distributed download platform. Its stable v1 reference is tag [`v1.0.0`](https://github.com/gazzy-source/all-media-downloader/releases/tag/v1.0.0), commit `830f351113669d6637e76de2fe3cd701f7078e7d`.
+The project is a small, single-node production application, not a distributed download platform. Its stable v1 reference is tag [`v1.0.0`](https://github.com/gazzy-source/all-media-downloader/releases/tag/v1.0.0), commit `b10318800348e75e322dc15fc1ca042b87b82c62`.
 
 ## Architecture at a glance
 

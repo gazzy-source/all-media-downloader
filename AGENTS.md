@@ -40,4 +40,4 @@ Prefer measurement over speculation, small reversible changes, focused regressio
 
 ## v1 checkpoint
 
-The production-stable reference is tag `v1.0.0`, commit `830f351113669d6637e76de2fe3cd701f7078e7d`. Treat it as a baseline, not proof that later working-tree code or production configuration has not changed.
+The production-stable reference is tag `v1.0.0`, commit `b10318800348e75e322dc15fc1ca042b87b82c62`. Treat it as a baseline, not proof that later working-tree code or production configuration has not changed.

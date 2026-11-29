@@ -1,6 +1,6 @@
 # v1 architecture
 
-This describes the single-node v1 application at the `v1.0.0` / `830f351` checkpoint. Code is authoritative when implementation and prose differ. Production sizing below is a timestamped VM snapshot from 2026-10-03 UTC, not a promise that the VM still has those values.
+This describes the single-node v1 application at the `v1.0.0` / `b103188` checkpoint. Code is authoritative when implementation and prose differ. Production sizing below is a timestamped VM snapshot from 2026-10-03 UTC, not a promise that the VM still has those values.
 
 ## System overview
 

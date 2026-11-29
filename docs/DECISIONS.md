@@ -1,6 +1,6 @@
 # v1 engineering decisions
 
-These decisions describe the production-stable v1 baseline (`v1.0.0`, `830f351`). Claims are marked **[M]** measured, **[C]** code-derived, **[E]** estimated, or **[R]** recommended. Production measurements below refer to the 24-hour October 2026 comparison and are correlational where noted.
+These decisions describe the production-stable v1 baseline (`v1.0.0`, `b103188`). Claims are marked **[M]** measured, **[C]** code-derived, **[E]** estimated, or **[R]** recommended. Production measurements below refer to the 24-hour October 2026 comparison and are correlational where noted.
 
 ## Asyncio handlers with threads for blocking work
 

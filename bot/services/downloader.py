@@ -3074,10 +3074,12 @@ class DownloadManager:
         raw_low = (msg or "").lower()
         if PRIVATE_URL_ERROR.lower() in raw_low:
             return PRIVATE_URL_ERROR  # not "private video, needs cookies"
-        from bot.services.dl_queue import QUEUE_FULL_TEXT
+        from bot.services.dl_queue import OWNER_QUEUE_FULL_TEXT, QUEUE_FULL_TEXT
 
         if QUEUE_FULL_TEXT.lower() in raw_low:
             return QUEUE_FULL_TEXT
+        if OWNER_QUEUE_FULL_TEXT.lower() in raw_low:
+            return OWNER_QUEUE_FULL_TEXT
         msg = _clean_extractor_message(msg)
         low = msg.lower()
         if (

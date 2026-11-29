@@ -70,6 +70,12 @@ ADMIN_IDS: set[int] = {
 MAX_CONCURRENT_DOWNLOADS: int = _env_int("MAX_CONCURRENT_DOWNLOADS", 5)
 # Jobs allowed to wait for a slot; beyond this, "busy, try in a minute".
 QUEUE_MAX_WAITING: int = max(1, _env_int("QUEUE_MAX_WAITING", 40))
+# ...and per account, so one person (a few 5-link posts) can't fill the shared
+# list and get every other user "busy". At least 5: one 5-link post must fit.
+QUEUE_MAX_WAITING_PER_USER: int = max(5, _env_int("QUEUE_MAX_WAITING_PER_USER", 6))
+# Links one account may have in "Reading link…" at once (admins exempt): the
+# metadata pool has 4 workers shared by everyone.
+MAX_ANALYSES_PER_USER: int = max(1, _env_int("MAX_ANALYSES_PER_USER", 2))
 MAX_FILE_SIZE_MB: float = _env_float("MAX_FILE_SIZE_MB", 49)
 MAX_FILE_SIZE_BYTES: int = int(MAX_FILE_SIZE_MB * 1024 * 1024)
 # Uploads to Telegram at once, and MB of files in flight (see upload_gate.py).

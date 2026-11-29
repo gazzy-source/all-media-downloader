@@ -678,9 +678,7 @@ async def auto_download_flow(
         if finished or not (job.cancelled and jobs.SHUTTING_DOWN):
             inflight_remove(chat.id, status.message_id)
         download_manager.cleanup_result_files(result)
-    if delivered and unconfirmed:
-        return _UNCONFIRMED
-    return delivered
+    return _UNCONFIRMED if delivered and unconfirmed else delivered
 
 
 async def start_url_flow(

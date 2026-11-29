@@ -559,6 +559,7 @@ def build_app() -> Application:
     command("paysupport", premium.cmd_paysupport)
     command("refund", premium.cmd_refund)
     command("binanceok", binance.cmd_binanceok)
+    command("binancepending", binance.cmd_binancepending)
     app.add_handler(PreCheckoutQueryHandler(premium.handle_precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, premium.handle_successful_payment))
     app.add_handler(MessageHandler(_RefundedPayment(), premium.handle_refunded_payment))

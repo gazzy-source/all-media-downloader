@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from contextlib import closing
 
@@ -64,8 +65,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     except ValueError:
         await msg.reply_text("That offer has changed — open /premium again.")
         return
-    except RuntimeError:  # "busy": no free amount right now
-        await msg.reply_text("Binance payments are busy right now — try again in a minute.")
+    except RuntimeError as e:
+        if str(e) == "too_many":
+            await msg.reply_text("⏳ You have several unpaid Binance orders. Pay one of "
+                                 "them, or try again tomorrow.")
+        else:  # "busy": no free amount right now
+            await msg.reply_text("Binance payments are busy right now — try again in a minute.")
         return
     except Exception:  # noqa: BLE001
         logger.exception("could not create a Binance order for %s", user.id)
@@ -84,10 +89,23 @@ async def _alert_error(context, exc: Exception) -> None:
         return
     _last_alert = now
     await _tell_admins(context, "⚠️ Binance Pay polling failed: "
-                                f"<code>{_html(type(exc).__name__)}: {_html(str(exc))[:200]}</code>")
+                                f"<code>{_html(type(exc).__name__)}: {_html(str(exc)[:200])}</code>")
 
 
-async def _announce(context, ev: dict) -> None:
+async def _tell_admins_ok(context, text: str) -> bool:
+    """Like premium._tell_admins, but says whether at least one admin got it."""
+    delivered = False
+    for admin in premium.ADMIN_IDS:
+        try:
+            await context.bot.send_message(admin, text, parse_mode=ParseMode.HTML)
+            delivered = True
+        except TelegramError as e:
+            logger.warning("could not reach admin %s: %s", admin, e)
+    return delivered
+
+
+async def _announce(context, ev: dict) -> bool:
+    """Send an event's messages; True when it is safe to mark it announced."""
     tx, amount = _html(ev["tx"]), _html(ev["amount"])
     if ev["kind"] == "paid":
         await _tell_admins(context, f"💳 <code>{ev['user']}</code> paid {amount} USDT "
@@ -99,10 +117,11 @@ async def _announce(context, ev: dict) -> None:
                             "Thank you for supporting the bot!", parse_mode=ParseMode.HTML)
         except TelegramError as e:
             logger.warning("could not tell %s about their Binance payment: %s", ev["user"], e)
-        return
+        return True
     who = f" from Binance ID <code>{_html(ev['payer'])}</code>" if ev.get("payer") else ""
     uid = ev.get("user") or "&lt;user id&gt;"
-    await _tell_admins(
+    # A review payment nobody was told about would be hidden for good.
+    return await _tell_admins_ok(
         context,
         f"🔎 Binance payment needs a manual check{who}.\n"
         f"Tx: <code>{tx}</code>\nAmount: {amount} USDT\nReason: {_html(ev['reason'])}\n"
@@ -129,13 +148,36 @@ async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         for ev in events:
             try:
-                await _announce(context, ev)
+                done = await _announce(context, ev)
             except Exception:  # noqa: BLE001 — a broken chat must not block marking
                 logger.exception("could not announce Binance event %s", ev.get("tx"))
+                done = ev["kind"] != "review"
+            if not done:
+                continue  # retried on the next run
             try:
                 await asyncio.to_thread(binance_pay.mark_announced, ev["tx"])
             except Exception:  # noqa: BLE001
                 logger.exception("could not mark %s announced", ev.get("tx"))
+
+
+async def cmd_binancepending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only: payments waiting for a manual /binanceok."""
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user or user.id not in premium.ADMIN_IDS:
+        return
+    rows = await asyncio.to_thread(binance_pay.pending_reviews, 20)
+    if not rows:
+        await msg.reply_text("No Binance payments waiting for review.")
+        return
+    lines = []
+    for r in rows:
+        when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["time"])) if r["time"] else "?"
+        who = f", from <code>{_html(r['payer'])}</code>" if r["payer"] else ""
+        lines.append(f"• <code>{_html(r['tx'])}</code> {_html(r['amount'])} {_html(r['currency'])} "
+                     f"— {_html(r['reason'])}, {when} UTC{who}")
+    await msg.reply_text("🔎 <b>Binance payments to review</b>\n\n" + "\n".join(lines)
+                         + "\n\nCredit with <code>/binanceok &lt;tx&gt; &lt;user id&gt;</code>",
+                         parse_mode=ParseMode.HTML)
 
 
 def _default_downloads(tx: str) -> int | None:
@@ -159,7 +201,7 @@ async def cmd_binanceok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not msg or not user or user.id not in premium.ADMIN_IDS:
         return
     args = getattr(context, "args", None) or []
-    if len(args) not in (2, 3) or not args[1].isdigit() or (len(args) == 3 and not args[2].isdigit()):
+    if len(args) not in (2, 3) or not all(re.fullmatch(r"[0-9]+", a) for a in args[1:]):
         await msg.reply_text("Usage: /binanceok <transactionId> <user id> [downloads]")
         return
     tx, target = args[0], int(args[1])

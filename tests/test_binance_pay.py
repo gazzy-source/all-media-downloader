@@ -67,12 +67,48 @@ def test_amounts_unique_over_50_orders():
     assert all(U < x <= U + 990_000 for x in units)
 
 
-def test_second_tap_replaces_first():
-    a = bp.create_order(7, 100)
-    b = bp.create_order(7, 100)
-    assert a["id"] != b["id"]
-    assert bp._order(a["id"])["status"] == "replaced"
-    assert bp.pending_count() == 1
+def test_second_tap_returns_the_same_open_order():
+    a = bp.create_order(7, 100, now=T0)
+    b = bp.create_order(7, 100, now=T0 + 30)
+    assert a == b
+    assert bp.pending_count(now=T0 + 30) == 1
+
+
+def test_switching_packs_replaces_the_open_order(tmp_path):
+    quota._reset_for_tests(tmp_path / "q.sqlite3", packs=((100, 100), (500, 500)))
+    bp._reset_for_tests(tmp_path / "q.sqlite3", packs=((100, U), (500, 5 * U)))
+    a = bp.create_order(7, 100, now=T0)
+    b = bp.create_order(7, 500, now=T0 + 5)
+    assert a["id"] != b["id"] and bp._order(a["id"])["status"] == "replaced"
+    assert bp.pending_count(now=T0 + 5) == 1
+
+
+def test_a_user_is_capped_at_five_orders_within_the_grace(tmp_path):
+    quota._reset_for_tests(tmp_path / "q.sqlite3", packs=((100, 100), (500, 500)))
+    bp._reset_for_tests(tmp_path / "q.sqlite3", packs=((100, U), (500, 5 * U)))
+    for i in range(5):
+        bp.create_order(7, (100, 500)[i % 2], now=T0 + i)
+    with pytest.raises(RuntimeError, match="too_many"):
+        bp.create_order(7, 500, now=T0 + 10)
+    bp.create_order(8, 100, now=T0 + 10)  # other users are unaffected
+    bp.create_order(7, 500, now=T0 + bp.LATE_GRACE + 100)  # the window slides
+
+
+def test_first_poll_does_not_replay_old_history():
+    old = _row("t0", 3 * U, T0 - 3600)
+    assert bp.poll_once(_fetcher([old]), now=T0 + 120) == []
+    assert bp.unannounced() == []
+
+
+def test_pending_reviews_lists_review_rows_only():
+    o = bp.create_order(7, 100, now=T0)
+    bp.poll_once(_fetcher([_row("t1", o["units"], T0 + 60),
+                           _row("t2", 5 * U, T0 + 61)]), now=T0 + 120)
+    rows = bp.pending_reviews()
+    assert [r["tx"] for r in rows] == ["t2"]
+    assert rows[0]["reason"] == "unmatched" and rows[0]["amount"] == "5.0000"
+    bp.credit_manually("t2", 7, 100)
+    assert bp.pending_reviews() == []
 
 
 def test_orders_survive_restart(tmp_path):

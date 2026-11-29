@@ -80,6 +80,8 @@ An optional second way to buy packs: the buyer sends an exact USDT amount (a uni
 - Polling runs only while an order could still be paid and relies on a 5-minute re-scan overlap, so a restart or short outage does not lose payments (crediting is idempotent per transaction).
 - Payments that cannot be matched safely (wrong amount, late, duplicate, non-USDT) are DMed to `ADMIN_IDS` with the transaction id and reason. Credit one with `/binanceok <transactionId> <user id> [downloads]`.
 - Refunds are manual: `/refund <payer id>` takes the downloads back but never calls Telegram; send the USDT back yourself in Binance.
+- On first enable only transfers made after the first poll (plus the 5-minute overlap) are seen; the owner's unrelated past personal transfers are not replayed. Each user may hold 5 orders per 24 h (tapping the same pack again returns the same amount). `/binancepending` lists payments waiting for `/binanceok`.
+- Telegram asks bots selling digital goods to use Stars; offering another payment method is the owner's risk.
 - Risk: receiving personal C2C payments for goods can lead Binance to freeze or review the account. Keep volumes modest and be ready to answer compliance questions.
 
 ## Useful inspection commands

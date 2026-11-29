@@ -1593,7 +1593,7 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
                 logger.warning(
                     "Metadata deadline hit after %s strategies for %s",
                     si,
-                    url[:80],
+                    redact.url(url, 80),
                 )
                 break
             opts = dict(base)
@@ -1982,7 +1982,7 @@ class DownloadManager:
         level = logger.warning if total > 8 else logger.info
         level(
             "analyze %.1fs (queue %.1fs + work %.1fs + build %.1fs) %s",
-            total, wait, work, time.monotonic() - done, url[:90],
+            total, wait, work, time.monotonic() - done, redact.url(url, 90),
         )
         if _platform_flags(urlparse(url).netloc.lower())["yt"]:
             emit(job_id, "metadata", outcome="complete",
@@ -2598,7 +2598,7 @@ class DownloadManager:
             if si and time.monotonic() > attempt_deadline:
                 logger.warning(
                     "Download attempt budget (%ss) spent after %s strategies: %s",
-                    DOWNLOAD_ATTEMPT_BUDGET, si, url[:80],
+                    DOWNLOAD_ATTEMPT_BUDGET, si, redact.url(url, 80),
                 )
                 break
             if si:
@@ -2664,7 +2664,7 @@ class DownloadManager:
                 if fi and time.monotonic() > attempt_deadline:
                     logger.warning(
                         "Download attempt budget (%ss) spent mid-ladder: %s",
-                        DOWNLOAD_ATTEMPT_BUDGET, url[:80],
+                        DOWNLOAD_ATTEMPT_BUDGET, redact.url(url, 80),
                     )
                     break
                 fmt = formats_to_try[fi]
@@ -2890,7 +2890,7 @@ class DownloadManager:
                 prepared = ydl.prepare_filename(info)
             logger.info(
                 "download reused the analysis extraction (%.1fs): %s",
-                time.monotonic() - started, url[:80],
+                time.monotonic() - started, redact.url(url, 80),
             )
             if _platform_flags(urlparse(url).netloc.lower())["yt"]:
                 emit(job_id, "download_strategy", attempt=1,
@@ -2904,7 +2904,7 @@ class DownloadManager:
         except Exception as e:
             logger.warning(
                 "Reusing the analysis failed (%s) — extracting afresh: %s",
-                str(e).split("\n")[-1][:120], url[:80],
+                str(e).split("\n")[-1][:120], redact.url(url, 80),
             )
             # A half-written file must not be resumed by the fresh attempt.
             outtmpl = opts.get("outtmpl")

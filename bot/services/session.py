@@ -17,6 +17,9 @@ class DownloadSession:
     user_id: int
     chat_id: int
     url: str
+    # Who the download is checked and counted against when that is not the
+    # tapping user: the group for an anonymous admin (see _actor_id).
+    account: int | None = None
     telemetry_id: str = ""
     created_at: float = field(default_factory=time.time)
 

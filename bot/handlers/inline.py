@@ -683,6 +683,7 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
         logger.info("inline cache hit — swapping cached %s", mode)
         if await _swap_in(context, imid, hit["kind"], hit["file_id"], hit.get("title", "")):
             quota.count(user_id)
+            job.counted = True  # in "used" now: no longer also active
             record_download(user_id, url, hit.get("title") or "", platform_from_url(url), mode,
                             INLINE_QUALITY, True)
             emit_terminal(telemetry_id, "success", delivery="cached")
@@ -737,6 +738,7 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             raise
         except QueueFull as e:
             emit_terminal(telemetry_id, "failure", **{"class": "other"})
+            rate_limiter.refund(user_id)  # nothing was downloaded
             await finish(f"⏳ {_esc(str(e))}")
             return
         if job.cancelled:
@@ -816,6 +818,7 @@ async def _deliver(context, job, mode, url, user_id, imid, title, started,
             await finish("❌ Telegram refused this file here. Tap <b>Open bot</b> to get it.")
             return
         quota.count(user_id)  # delivered: count before any bookkeeping can fail
+        job.counted = True  # in "used" now: no longer also active
         # Cached only once Telegram has accepted it in a message (an invalid
         # file_id would make every later inline answer for this link fail as
         # a whole) — and only if it IS the promised quality, not a fallback.

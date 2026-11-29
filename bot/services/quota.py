@@ -206,8 +206,11 @@ def _chat_covered(led: _Ledger, chat: int) -> bool:
     before this existed) are free.
     """
     row = led.owner.get(chat)
-    if row is None or not row[2]:
-        return True  # no adder known (added before this), or left and not re-added yet
+    if row is None:
+        return True  # no adder known (added before this existed)
+    # An inactive row still counts for its own chat: a download from it means
+    # the bot IS there (a membership event was lost or misordered), so it gets
+    # its adder's slot check, never a free pass.
     owner, ts = row[0], row[1]
     if owner in ADMIN_IDS or owner in led.approved:
         return True
@@ -420,12 +423,15 @@ def _chat_event(chat: int, owner: int | None, active: bool, at: float) -> None:
     with _write_lock:
         with _lock:
             row = _load().owner.get(chat)
-        if row is not None and at < row[3]:
+        # Older is stale; on a tie (Telegram time is whole seconds) "added"
+        # wins, so a quick remove + re-add can't leave a live chat marked gone.
+        if row is not None and (at < row[3] or (at == row[3] and not active)):
             return  # stale event
         if active:
             if row is not None and row[2] and row[0] == owner:
-                return  # already in, same adder (e.g. promoted to admin)
-            new = (owner, at, True, at)
+                new = (owner, row[1], True, at)  # still in, same adder: keep its slot
+            else:
+                new = (owner, at, True, at)
         elif row is None:
             return  # never knew it was here
         else:

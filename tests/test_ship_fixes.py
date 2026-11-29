@@ -219,6 +219,19 @@ class TestChatsPerAdder:
         assert covered.count(True) == 3
 
 
+    def test_added_wins_a_same_second_tie(self):
+        quota.chat_added(-1007, 42, at=100.0)
+        quota.chat_added(-1007, 42, at=200.0)
+        quota.chat_removed(-1007, at=200.0)  # same second as the re-add
+        assert quota._ledger.owner[-1007][2]
+
+    def test_inactive_chat_still_gets_the_slot_check(self):
+        for chat in (-1001, -1002, -1003):
+            quota.chat_added(chat, 42, at=100.0)
+        quota.chat_added(-1004, 42, at=200.0)
+        quota.chat_removed(-1004, at=300.0)  # misordered/lost: the bot is really there
+        assert not quota.can_download(-1004), "4th chat is not free just for being inactive"
+
     def test_older_chat_owner_table_is_migrated(self, tmp_path):
         import sqlite3
 
@@ -250,3 +263,28 @@ class TestProxiedDestinations:
                 s.connect(("169.254.169.254", 80))
         finally:
             s.close()
+
+
+class TestSocksDestinationCheck:
+    def test_unresolvable_name_fails_closed(self, monkeypatch):
+        import socket
+
+        from bot.utils.deadline import PrivateAddressRefused, check_destination, public_only
+
+        def nope(*a, **k):
+            raise socket.gaierror("no")
+
+        monkeypatch.setattr(socket, "getaddrinfo", nope)
+        with public_only({("127.0.0.1", 40000)}), pytest.raises(PrivateAddressRefused):
+            check_destination(("rebind.example", 443))
+
+    def test_checked_ip_is_what_the_proxy_gets(self, monkeypatch):
+        import socket
+
+        from bot.utils.deadline import check_destination, public_only
+
+        monkeypatch.setattr(socket, "getaddrinfo",
+                            lambda *a, **k: [(2, 1, 6, "", ("93.184.215.14", 443))])
+        with public_only({("127.0.0.1", 40000)}):
+            assert check_destination(("example.com", 443)) == ("93.184.215.14", 443)
+        assert check_destination(("example.com", 443)) == ("example.com", 443), "unguarded: as is"

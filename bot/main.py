@@ -31,11 +31,12 @@ from bot.config import (
     TEMP_DIR,
     TEMP_CLEANUP_HOURS,
     TELEGRAM_API_URL,
+    BINANCE_POLL_SECONDS,
     WARMUP_INTERVAL_MIN,
     WARMUP_ON_START,
     WARMUP_URL,
 )
-from bot.handlers import premium
+from bot.handlers import binance, premium
 from bot.handlers.download import handle_callback, handle_message
 from bot.handlers.inline import (
     handle_chosen_inline_result,
@@ -52,6 +53,7 @@ from bot.handlers.start import (
     cmd_start,
     cmd_stats,
 )
+from bot.services import binance_pay
 from bot.services.session import sessions
 from bot.utils.instance_lock import acquire_single_instance
 
@@ -556,6 +558,7 @@ def build_app() -> Application:
     command("revokefree", premium.cmd_revokefree)
     command("paysupport", premium.cmd_paysupport)
     command("refund", premium.cmd_refund)
+    command("binanceok", binance.cmd_binanceok)
     app.add_handler(PreCheckoutQueryHandler(premium.handle_precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, premium.handle_successful_payment))
     app.add_handler(MessageHandler(_RefundedPayment(), premium.handle_refunded_payment))
@@ -614,6 +617,9 @@ def build_app() -> Application:
                 interval=WARMUP_INTERVAL_MIN * 60,
                 first=WARMUP_INTERVAL_MIN * 60,
             )
+        if binance_pay.enabled():
+            app.job_queue.run_repeating(
+                binance.poll_job, interval=BINANCE_POLL_SECONDS, first=BINANCE_POLL_SECONDS)
 
     return app
 

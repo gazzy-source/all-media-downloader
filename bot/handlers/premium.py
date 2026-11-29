@@ -29,7 +29,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from bot.config import ADMIN_IDS
-from bot.services import quota
+from bot.services import binance_pay, quota
 
 logger = logging.getLogger(__name__)
 
@@ -81,14 +81,23 @@ def quota_text(user_id: int) -> str:
         f"{packs}\n\n"
         "Packs never expire and stack. Buyers also skip ahead in the queue.\n"
         f"Channels are free, up to {_n(quota.CHAT_DAILY)} downloads a day.\n\n"
-        "<i>Payment is handled by Telegram. Help: /paysupport</i>"
+        + ("💳 Or pay in USDT with Binance Pay.\n\n" if binance_pay.enabled() else "")
+        + "<i>Payment is handled by Telegram. Help: /paysupport</i>"
     )
 
 
 def _packs_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton(
+    rows = [[InlineKeyboardButton(
         f"⭐ {_n(n)} downloads — {_n(s)} Stars", callback_data=f"pay:{n}")]
-        for n, s in quota.PACKS])
+        for n, s in quota.PACKS]
+    rows += [[InlineKeyboardButton(
+        f"💳 {_n(n)} downloads — {_usdt(u)} USDT", callback_data=f"bnb:{n}")]
+        for n, u in binance_pay.offers()]
+    return InlineKeyboardMarkup(rows)
+
+
+def _usdt(units: int) -> str:
+    return binance_pay.fmt_units(units).rstrip("0").rstrip(".")
 
 
 def refusal(account: int, *, user_id: int | None, private: bool,
@@ -286,11 +295,15 @@ async def cmd_paysupport(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not text:
         await msg.reply_text(
             "💬 <b>Payment support</b>\n\n"
-            "Downloads are paid with Telegram Stars. If you were charged but the "
+            "Downloads are paid with Telegram Stars"
+            + (" or Binance Pay (USDT)" if binance_pay.enabled() else "")
+            + ". If you were charged but the "
             "downloads weren't added, or you want a refund, send:\n\n"
             "<code>/paysupport what happened and the date</code>\n\n"
             "It goes straight to the bot owner. Refunds return to your Stars "
-            "balance.",
+            "balance."
+            + ("\n\nBinance payments are refunded manually by the owner."
+               if binance_pay.enabled() else ""),
             parse_mode=ParseMode.HTML,
         )
         return
@@ -354,6 +367,20 @@ async def cmd_refund(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     charge = quota.last_charge(payer)
     if not charge:
         await msg.reply_text("No refundable purchase for that user.")
+        return
+    if charge["charge_id"].startswith("binance:"):
+        # Paid in USDT: there is nothing to refund through Telegram.
+        try:
+            await asyncio.to_thread(quota.mark_refunded, charge["charge_id"])
+        except Exception:  # noqa: BLE001
+            logger.exception("refund of %s not recorded", charge["charge_id"])
+            await msg.reply_text("⚠️ Couldn't take the downloads back; try again.")
+            return
+        logger.info("admin %s took back Binance charge %s", user.id, charge["charge_id"])
+        await msg.reply_text(
+            f"✅ Took back the {charge['downloads']} downloads from {payer}. Send the USDT "
+            f"back manually in Binance (<code>{_html(charge['charge_id'])}</code>).",
+            parse_mode=ParseMode.HTML)
         return
     try:
         await context.bot.refund_star_payment(

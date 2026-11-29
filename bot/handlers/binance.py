@@ -1,0 +1,178 @@
+"""
+Binance Pay (USDT) as a second way to buy download packs.
+
+  bnb:<downloads> button -> order with a unique amount -> buyer pays the owner's
+  Pay ID -> poll_job (repeating job) matches the Pay history -> pack added.
+  Anything that cannot be matched safely is parked for the owner:
+  /binanceok <transactionId> <user id> [downloads] credits it by hand.
+
+All HTTP and SQLite work runs in worker threads, never on the event loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import closing
+
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.error import TelegramError
+from telegram.ext import ContextTypes
+
+from bot import config
+from bot.handlers import premium
+from bot.handlers.premium import _html, _n, _tell_admins
+from bot.services import binance_pay
+
+logger = logging.getLogger(__name__)
+
+_poll_lock = asyncio.Lock()
+_ALERT_EVERY = 3600.0
+_last_alert = float("-inf")  # monotonic time of the last error alert to the owner
+
+
+def _order_text(units: int) -> str:
+    return (
+        "💳 <b>Pay with Binance</b>\n\n"
+        f"Send <b>exactly</b> <code>{binance_pay.fmt_units(units)}</code> USDT to Binance "
+        f"Pay ID <code>{_html(binance_pay._PAY_ID)}</code>.\n\n"
+        f"Valid for {config.BINANCE_ORDER_TTL_MIN} minutes. Downloads are added "
+        "automatically within about a minute.\n"
+        "<i>Any other amount needs a manual check by the owner.</i>"
+    )
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """bnb:<downloads> — create an order and show the exact amount to send."""
+    query, user = update.callback_query, update.effective_user
+    if not query or not user:
+        return
+    msg = getattr(query, "message", None) or update.effective_message
+    if msg is None:
+        return
+    chat = update.effective_chat
+    if chat is None or chat.type != "private":
+        await msg.reply_text("💳 Pay in a private chat with me, then open /premium.")
+        return
+    parts = (query.data or "").split(":")
+    if len(parts) != 2 or parts[0] != "bnb" or not parts[1].isdigit():
+        return
+    try:
+        order = await asyncio.to_thread(binance_pay.create_order, user.id, int(parts[1]))
+    except ValueError:
+        await msg.reply_text("That offer has changed — open /premium again.")
+        return
+    except RuntimeError:  # "busy": no free amount right now
+        await msg.reply_text("Binance payments are busy right now — try again in a minute.")
+        return
+    except Exception:  # noqa: BLE001
+        logger.exception("could not create a Binance order for %s", user.id)
+        await msg.reply_text("Couldn't start the payment. Please try again shortly.")
+        return
+    await msg.reply_text(_order_text(order["units"]), parse_mode=ParseMode.HTML)
+
+
+async def _alert_error(context, exc: Exception) -> None:
+    global _last_alert
+    now = time.monotonic()
+    if now - _last_alert < _ALERT_EVERY:
+        return
+    _last_alert = now
+    await _tell_admins(context, "⚠️ Binance Pay polling failed: "
+                                f"<code>{_html(type(exc).__name__)}: {_html(str(exc))[:200]}</code>")
+
+
+async def _announce(context, ev: dict) -> None:
+    tx, amount = _html(ev["tx"]), _html(ev["amount"])
+    if ev["kind"] == "paid":
+        await _tell_admins(context, f"💳 <code>{ev['user']}</code> paid {amount} USDT "
+                                    f"for {_n(ev['downloads'])} downloads "
+                                    f"(<code>{tx}</code>).")
+        try:
+            await context.bot.send_message(
+                ev["user"], f"✅ <b>{_n(ev['downloads'])} downloads added.</b> "
+                            "Thank you for supporting the bot!", parse_mode=ParseMode.HTML)
+        except TelegramError as e:
+            logger.warning("could not tell %s about their Binance payment: %s", ev["user"], e)
+        return
+    who = f" from Binance ID <code>{_html(ev['payer'])}</code>" if ev.get("payer") else ""
+    uid = ev.get("user") or "&lt;user id&gt;"
+    await _tell_admins(
+        context,
+        f"🔎 Binance payment needs a manual check{who}.\n"
+        f"Tx: <code>{tx}</code>\nAmount: {amount} USDT\nReason: {_html(ev['reason'])}\n"
+        f"Credit with: <code>/binanceok {tx} {uid}</code>")
+
+
+async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Repeating job: match new Pay history to open orders (skipped when idle)."""
+    if _poll_lock.locked():
+        return
+    async with _poll_lock:
+        try:
+            if not await asyncio.to_thread(binance_pay.needs_poll):
+                return
+            events = await asyncio.to_thread(binance_pay.poll_once)
+        except Exception as e:  # noqa: BLE001 — BinanceError, NotSaved, sqlite3.Error, ...
+            logger.warning("Binance poll failed: %s: %s", type(e).__name__, e)
+            await _alert_error(context, e)
+            return
+        for ev in events:
+            try:
+                await _announce(context, ev)
+            except Exception:  # noqa: BLE001 — one bad event must not drop the rest
+                logger.exception("could not announce Binance event %s", ev.get("tx"))
+
+
+def _default_downloads(tx: str) -> int | None:
+    """The matched order's pack for this payment, else the smallest offer."""
+    try:
+        with closing(binance_pay._connect()) as con:
+            r = con.execute("SELECT order_id FROM binance_payments WHERE transaction_id=?",
+                            (tx,)).fetchone()
+        o = binance_pay._order(r[0]) if r and r[0] else None
+        if o:
+            return o["downloads"]
+    except Exception:  # noqa: BLE001 — fall back to the smallest offer
+        logger.exception("could not look up the order of %s", tx)
+    offers = binance_pay.offers()
+    return min(n for n, _ in offers) if offers else None
+
+
+async def cmd_binanceok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin only: /binanceok <transactionId> <user id> [downloads]."""
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user or user.id not in premium.ADMIN_IDS:
+        return
+    args = getattr(context, "args", None) or []
+    if len(args) not in (2, 3) or not args[1].isdigit() or (len(args) == 3 and not args[2].isdigit()):
+        await msg.reply_text("Usage: /binanceok <transactionId> <user id> [downloads]")
+        return
+    tx, target = args[0], int(args[1])
+    downloads = int(args[2]) if len(args) == 3 else await asyncio.to_thread(_default_downloads, tx)
+    if not downloads:
+        await msg.reply_text("Binance Pay is not enabled; give the downloads explicitly.")
+        return
+    try:
+        st = await asyncio.to_thread(binance_pay.credit_manually, tx, target, downloads)
+    except KeyError:
+        await msg.reply_text("Unknown transaction id (the poller has not seen it).")
+        return
+    except ValueError as e:
+        await msg.reply_text(f"Not credited: {e}")
+        return
+    except Exception as e:  # noqa: BLE001
+        logger.exception("manual Binance credit of %s failed", tx)
+        await msg.reply_text(f"⚠️ Could not credit: {type(e).__name__}")
+        return
+    logger.info("admin %s credited binance:%s to %s (%s downloads)", user.id, tx, target, downloads)
+    await msg.reply_text(f"✅ Credited {_n(downloads)} downloads to {target} "
+                         f"({_n(max(0, st['remaining']))} left).")
+    try:
+        await context.bot.send_message(
+            target, f"✅ <b>{_n(downloads)} downloads added.</b> Thank you for supporting "
+                    "the bot!", parse_mode=ParseMode.HTML)
+    except TelegramError:
+        pass

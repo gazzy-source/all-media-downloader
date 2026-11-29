@@ -107,9 +107,15 @@ def refusal(account: int, *, user_id: int | None, private: bool,
     if quota.is_chat(account):
         # Channels and anonymous admins: free, capped per day; nothing to buy.
         if not quota.status(account)["covered"]:
+            days = quota.FREE_CHAT_RELEASE_DAYS
+            if days > 0:
+                shown = f"{days:g} day" + ("" if days == 1 else "s")
+                way = (f"A chat I'm removed from keeps its place for {shown}, so ask the "
+                       "bot owner to approve this one.")
+            else:
+                way = "Remove me from one of them, or ask the bot owner to approve this one."
             return (f"🚫 The person who added me here already has {_n(quota.FREE_CHATS)} "
-                    "free chats with me. Remove me from one of them, or ask the bot "
-                    "owner to approve this one.", None)
+                    f"free chats with me. {way}", None)
         return (f"⏳ This chat has used today's {_n(quota.CHAT_DAILY)} free downloads. "
                 "More from 00:00 UTC.", None)
     if private and user_id == account:

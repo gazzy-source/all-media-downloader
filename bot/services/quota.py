@@ -51,6 +51,7 @@ from bot.config import (
     FREE_DOWNLOADS,
     CHAT_DAILY_DOWNLOADS,
     FREE_CHATS_PER_USER,
+    FREE_CHAT_RELEASE_DAYS as _RELEASE_DAYS,
     PAID_RATE_MULT,
     PAYWALL_ENABLED,
     RATE_LIMIT_PER_HOUR,
@@ -62,6 +63,8 @@ ENABLED = PAYWALL_ENABLED
 FREE = FREE_DOWNLOADS
 CHAT_DAILY = CHAT_DAILY_DOWNLOADS
 FREE_CHATS = FREE_CHATS_PER_USER
+# A removed chat keeps its adder's slot this long (0: freed at once).
+FREE_CHAT_RELEASE_DAYS = _RELEASE_DAYS
 PACKS: tuple[tuple[int, int], ...] = DOWNLOAD_PACKS  # (downloads, stars)
 
 _PATH: Path = DATA_DIR / "quota.sqlite3"
@@ -204,6 +207,10 @@ def _chat_covered(led: _Ledger, chat: int) -> bool:
     A chat is free if whoever added the bot has at most FREE_CHATS of them
     (their earliest ones), or is the owner. Chats with no known adder (added
     before this existed) are free.
+
+    A chat the bot was removed from still holds its slot for
+    FREE_CHAT_RELEASE_DAYS after the removal: freed at once, "remove the bot,
+    make the next channel" was a fresh daily allowance every time.
     """
     row = led.owner.get(chat)
     if row is None:
@@ -215,8 +222,10 @@ def _chat_covered(led: _Ledger, chat: int) -> bool:
     if owner in ADMIN_IDS or owner in led.approved:
         return True
     # Their earliest chats are the free ones; the chat id breaks a tie.
-    earlier = sum(1 for c, (o, t, active, _) in led.owner.items()
-                  if active and o == owner and (t, c) < (ts, chat))
+    held_since = time.time() - FREE_CHAT_RELEASE_DAYS * 86400
+    earlier = sum(1 for c, (o, t, active, at) in led.owner.items()
+                  if (active or (FREE_CHAT_RELEASE_DAYS > 0 and at > held_since))
+                  and o == owner and (t, c) < (ts, chat))
     return earlier < FREE_CHATS
 
 
@@ -452,7 +461,7 @@ def chat_added(chat: int, owner: int, at: float | None = None) -> None:
 
 
 def chat_removed(chat: int, at: float | None = None) -> None:
-    """The bot left or was removed: the adder's free slot is free again."""
+    """The bot left or was removed: the adder's slot is free FREE_CHAT_RELEASE_DAYS later."""
     _chat_event(chat, None, False, time.time() if at is None else at)
 
 
@@ -464,8 +473,10 @@ def approved_accounts() -> list[int]:
 def _reset_for_tests(path: Path, *, enabled: bool = True, free: int = 100,
                      packs: tuple[tuple[int, int], ...] = ((100, 100), (10000, 10000))) -> None:
     global _PATH, ENABLED, FREE, PACKS, _ledger, _load_failed_at, FREE_CHATS
+    global FREE_CHAT_RELEASE_DAYS
     flush()
     with _lock:
         _PATH, ENABLED, FREE, PACKS, _ledger = path, enabled, free, packs, None
         FREE_CHATS = 3
+        FREE_CHAT_RELEASE_DAYS = 7.0
         _load_failed_at = float("-inf")

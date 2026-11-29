@@ -131,9 +131,12 @@ DOWNLOAD_PACKS: tuple[tuple[int, int], ...] = parse_packs(
 # new chat is free to create. /approvefree lifts the cap.
 CHAT_DAILY_DOWNLOADS: int = max(0, _env_int("CHAT_DAILY_DOWNLOADS", 10))
 # Free chats per person who adds the bot (each still capped per day): without
-# it, N throwaway channels gave 10N free downloads a day. Removing the bot from
-# a chat frees its slot. Chats added before this existed stay free.
+# it, N throwaway channels gave 10N free downloads a day. A chat the bot was
+# removed from keeps holding its adder's slot for FREE_CHAT_RELEASE_DAYS (0 =
+# freed at once): otherwise removing the bot and making the next channel was
+# a fresh daily allowance each time. Chats added before this existed stay free.
 FREE_CHATS_PER_USER: int = max(0, _env_int("FREE_CHATS_PER_USER", 3))
+FREE_CHAT_RELEASE_DAYS: float = max(0.0, _env_float("FREE_CHAT_RELEASE_DAYS", 7))
 
 # Binance Pay (USDT) as a second way to buy packs, paid to the owner's personal
 # Pay ID and matched by a unique amount suffix. Off unless all three are set.

@@ -175,9 +175,12 @@ class TestChatsPerAdder:
         assert "already has 3 free chats" in text
 
     def test_removing_the_bot_frees_a_slot(self):
-        for chat in (-1001, -1002, -1003, -1004):
-            quota.chat_added(chat, 42)
-        quota.chat_removed(-1001)
+        # Freed FREE_CHAT_RELEASE_DAYS after the removal (audit 2026-11-29 M2),
+        # not at once: tests/test_audit_2026_11_29.py covers the hold itself.
+        for i, chat in enumerate((-1001, -1002, -1003, -1004)):
+            quota.chat_added(chat, 42, at=100.0 + i)
+        assert not quota.can_download(-1004)
+        quota.chat_removed(-1001, at=200.0)  # long ago
         assert quota.can_download(-1004)
 
     def test_owner_and_old_chats_are_free(self):

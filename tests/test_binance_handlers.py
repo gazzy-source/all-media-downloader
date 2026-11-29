@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -53,7 +54,7 @@ async def test_button_sends_exact_amount():
     upd, msg = _cb("bnb:100")
     await bh.handle_callback(upd, _ctx())
     text = msg.reply_text.await_args.args[0]
-    with bp._connect() as con:
+    with closing(bp._connect()) as con:
         units = con.execute("SELECT units FROM binance_orders").fetchone()[0]
     assert text == (
         "💳 <b>Pay with Binance</b>\n\nSend <b>exactly</b> "
@@ -67,7 +68,7 @@ async def test_button_refused_in_groups():
     upd, msg = _cb("bnb:100", chat_type="supergroup")
     await bh.handle_callback(upd, _ctx())
     assert "private" in msg.reply_text.await_args.args[0]
-    with bp._connect() as con:
+    with closing(bp._connect()) as con:
         assert con.execute("SELECT COUNT(*) FROM binance_orders").fetchone()[0] == 0
 
 
@@ -167,7 +168,12 @@ async def test_a_broken_chat_does_not_cause_resends(monkeypatch):
     ctx = _ctx()
     ctx.bot.send_message.side_effect = TelegramError("blocked")
     await bh.poll_job(ctx)
+    # The paid event is done; the review one stays until an admin was reached.
+    assert [e["tx"] for e in bp.unannounced()] == ["t2"]
+    ctx.bot.send_message.side_effect = None
+    await bh.poll_job(ctx)
     assert bp.unannounced() == []
+    assert "t2" in "\n".join(_sent(ctx, OWNER))
 
 
 async def test_poll_job_error_alerts_at_most_hourly(monkeypatch):
@@ -269,3 +275,38 @@ async def test_binanceok_admin_only(monkeypatch):
     await bh.cmd_binanceok(admin, ctx)
     assert credit == [("t9", BUYER, 100)]
     assert "✅" in admin.effective_message.reply_text.await_args.args[0]
+
+
+async def test_too_many_orders_reply():
+    for i in range(5):
+        with closing(bp._connect()) as con:
+            con.execute("INSERT INTO binance_orders (id, user, downloads, units, status, "
+                        "created, expires) VALUES (?,?,?,?, 'expired', ?, ?)",
+                        (f"o{i}", BUYER, 100, 10**8 + (i + 1) * 10**4, __import__("time").time(),
+                         __import__("time").time() - 1))
+    upd, msg = _cb("bnb:100")
+    await bh.handle_callback(upd, _ctx())
+    assert "several unpaid" in msg.reply_text.await_args.args[0]
+
+
+async def test_binancepending_admin_only_and_lists_rows(monkeypatch):
+    _setup_two(monkeypatch)
+    await bh.poll_job(_ctx())
+    ctx = _ctx()
+    stranger = SimpleNamespace(effective_message=_msg(), effective_user=SimpleNamespace(id=5))
+    await bh.cmd_binancepending(stranger, ctx)
+    assert not stranger.effective_message.reply_text.await_count
+    admin = SimpleNamespace(effective_message=_msg(), effective_user=SimpleNamespace(id=OWNER))
+    await bh.cmd_binancepending(admin, ctx)
+    text = admin.effective_message.reply_text.await_args.args[0]
+    assert "t2" in text and "5.0000" in text and "unmatched" in text and "/binanceok" in text
+
+
+async def test_binanceok_rejects_non_ascii_digits(monkeypatch):
+    called = []
+    monkeypatch.setattr(bp, "credit_manually", lambda *a: called.append(a))
+    ctx = _ctx()
+    ctx.args = ["t1", "\u0664\u0662"]  # Arabic-Indic digits
+    admin = SimpleNamespace(effective_message=_msg(), effective_user=SimpleNamespace(id=OWNER))
+    await bh.cmd_binanceok(admin, ctx)
+    assert not called and "Usage" in admin.effective_message.reply_text.await_args.args[0]

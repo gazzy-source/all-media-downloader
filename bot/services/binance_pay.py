@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 __all__ = ["UNITS", "to_units", "fmt_units", "enabled", "offers", "create_order",
            "pending_count", "BinanceError", "fetch_transactions", "poll_once",
-           "needs_poll", "credit_manually", "unannounced", "mark_announced"]
+           "needs_poll", "credit_manually", "unannounced", "mark_announced", "pending_reviews"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS binance_orders (
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS binance_kv (k TEXT PRIMARY KEY, v TEXT);
 """
 
 LATE_GRACE = 24 * 3600  # seconds a late payment is still honoured
+MAX_ORDERS_PER_USER = 5  # per LATE_GRACE window: a user cannot use up a pack's amounts
 _write_lock = threading.Lock()
 _PAY_ID: str = config.BINANCE_PAY_ID
 _KEY: str = config.BINANCE_API_KEY
@@ -104,6 +105,16 @@ def create_order(user: int, downloads: int, now: float | None = None) -> dict:
         con.execute("BEGIN IMMEDIATE")
         try:
             _expire(con, now)
+            open_ = con.execute(
+                "SELECT * FROM binance_orders WHERE status='pending' AND user=? "
+                "AND downloads=? AND expires>? ORDER BY created DESC LIMIT 1",
+                (user, downloads, now)).fetchone()
+            if open_ is not None:  # same pack tapped again: the same amount
+                con.execute("COMMIT")
+                return {k: open_[k] for k in ("id", "user", "downloads", "units", "status", "created", "expires")}
+            if con.execute("SELECT COUNT(*) FROM binance_orders WHERE user=? AND created>?",
+                           (user, now - LATE_GRACE)).fetchone()[0] >= MAX_ORDERS_PER_USER:
+                raise RuntimeError("too_many")
             con.execute("UPDATE binance_orders SET status='replaced' "
                         "WHERE status='pending' AND user=?", (user,))
             # Every amount still inside the late grace, whatever its status: a
@@ -288,7 +299,15 @@ def poll_once(fetch=fetch_transactions, now: float | None = None) -> list[dict]:
     now_ms = int(now * 1000)
     with closing(_connect()) as con:
         cursor = _kv_get(con, "cursor_ms")
-    cursor_ms = int(cursor) if cursor else now_ms - 24 * 3600 * 1000
+    if cursor:
+        cursor_ms = int(cursor)
+    else:
+        # First run: only what happens from now on (plus the overlap, and back to
+        # the oldest still-payable order) is ours; older personal transfers are not.
+        with closing(_connect()) as con:
+            oldest = con.execute("SELECT MIN(created) FROM binance_orders "
+                                 "WHERE expires>?", (now - LATE_GRACE,)).fetchone()[0]
+        cursor_ms = min(now_ms, int(oldest * 1000)) if oldest else now_ms
     start = max(cursor_ms - _OVERLAP_MS, now_ms - _MAX_LOOKBACK_MS)
     found: dict[str, dict] = {}
     _collect(fetch, start, now_ms, found)
@@ -332,6 +351,23 @@ def unannounced() -> list[dict]:
         out.append({"kind": r["outcome"], "user": r["o_user"], "downloads": r["o_downloads"],
                     "order_id": r["order_id"], "tx": r["transaction_id"], "amount": shown,
                     "reason": r["reason"] or ("matched" if r["outcome"] == "paid" else "unmatched"),
+                    "payer": r["payer"] or ""})
+    return out
+
+
+def pending_reviews(limit: int = 20) -> list[dict]:
+    """Payments parked for the owner (outcome 'review'), oldest first."""
+    with closing(_connect()) as con:
+        rows = con.execute("SELECT * FROM binance_payments WHERE outcome='review' "
+                           "ORDER BY tx_time, rowid LIMIT ?", (limit,)).fetchall()
+    out = []
+    for r in rows:
+        try:
+            shown = fmt_units(r["units"]) if r["units"] else str(json.loads(r["raw"]).get("amount", "0"))
+        except (ValueError, TypeError, AttributeError):
+            shown = fmt_units(r["units"] or 0)
+        out.append({"tx": r["transaction_id"], "amount": shown, "currency": r["currency"] or "",
+                    "reason": r["reason"] or "unmatched", "time": r["tx_time"],
                     "payer": r["payer"] or ""})
     return out
 

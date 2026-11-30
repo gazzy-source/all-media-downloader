@@ -1547,15 +1547,56 @@ def _log_failure(message: str, *args: Any) -> None:
     logger.error(message + "\n%s", *args, tb)
 
 
-def _has_video_formats(info: dict[str, Any] | None) -> bool:
-    """Whether an extraction lists a format with a video track (not audio/images only)."""
-    for f in (info or {}).get("formats") or []:
-        vcodec = f.get("vcodec")
-        if vcodec == "none":
-            continue
-        if vcodec or f.get("height") or f.get("width"):
-            return True
-    return False
+# A post that positively has no video (a TikTok photo slideshow) may fetch its
+# small media through a region proxy; this caps it, so a misclassified post
+# can't pull a large file through the metered plan.
+REGION_PROXY_MEDIA_CAP_BYTES = 8 * 1024 * 1024
+REGION_PROXY_CAP_MESSAGE = (
+    f"This post's media is over the {REGION_PROXY_MEDIA_CAP_BYTES // (1024 * 1024)} MB "
+    "the bot fetches for this site, so it can't be downloaded."
+)
+
+
+def _positively_videoless(info: Any) -> bool:
+    """
+    True only with positive evidence that an extraction has no video: every
+    format explicitly vcodec "none" (a slideshow's soundtrack), or no formats,
+    no media URL of its own, and images. None, entries, a missing or unknown
+    vcodec: False (fail closed).
+    """
+    if not isinstance(info, dict) or info.get("_type", "video") != "video":
+        return False
+    if info.get("entries"):
+        return False
+    formats = info.get("formats")
+    if formats:
+        return all(isinstance(f, dict) and f.get("vcodec") == "none" for f in formats)
+    return not info.get("url") and bool(info.get("thumbnails") or info.get("images"))
+
+
+def _region_cap_filter(inner: Callable[..., Any] | None) -> Callable[..., Any]:
+    """match_filter that refuses a file known to be over the region-proxy cap."""
+    def match(info: dict[str, Any], *, incomplete: bool = False) -> Any:
+        if not incomplete:
+            size = info.get("filesize") or info.get("filesize_approx")
+            if size and size > REGION_PROXY_MEDIA_CAP_BYTES:
+                raise JobRefused(REGION_PROXY_CAP_MESSAGE)
+        return inner(info, incomplete=incomplete) if inner else None
+    return match
+
+
+def _work_dir_has_media(opts: dict[str, Any]) -> bool:
+    """Whether the job's directory holds a finished, non-empty file."""
+    out = opts.get("outtmpl")
+    if not isinstance(out, str):
+        return False
+    d = Path(out).parent
+    try:
+        return any(f.is_file() and f.stat().st_size > 0
+                   and not f.name.endswith((".part", ".ytdl", ".temp"))
+                   for f in d.iterdir())
+    except OSError:
+        return False
 
 
 def _meta_cache_drop(url: str) -> None:
@@ -2746,12 +2787,19 @@ class DownloadManager:
             strategies = [{}, {"drop_impersonate": True}]
             orig_indices = [0, 1]
 
+        region_small = False
         if opts.get("_region_proxy"):
             reused = self._download_region_proxied(opts, url, title_hint, primary,
                                                    job_id=job_id)
-            # None only for a post without video (a TikTok photo slideshow's
-            # soundtrack, a few hundred KB): the ladder below may fetch it
-            # through the region proxy, as before. Video never gets here.
+            if reused is None:
+                # Only a fresh extraction that positively shows no video (a
+                # TikTok photo slideshow's soundtrack or images, a few hundred
+                # KB): the ladder below may fetch it through the region proxy,
+                # capped so a misread post can't pull a large file through it.
+                region_small = True
+                opts = dict(opts)
+                opts["max_filesize"] = REGION_PROXY_MEDIA_CAP_BYTES
+                opts["match_filter"] = _region_cap_filter(opts.get("match_filter"))
         else:
             reused = self._download_from_analysis(opts, url, title_hint, primary,
                                                   job_id=job_id)
@@ -2886,6 +2934,9 @@ class DownloadManager:
                                     fmt[:40],
                                     bool(attempt_opts.get("cookiefile")),
                                 )
+                        if region_small and not _work_dir_has_media(opts):
+                            # max_filesize: yt-dlp skipped or aborted the file.
+                            raise JobRefused(REGION_PROXY_CAP_MESSAGE)
                         return info, prepared, title
                 except yt_dlp.utils.DownloadError as e:
                     last_err = e
@@ -3059,12 +3110,14 @@ class DownloadManager:
                 return reused
         _meta_cache_drop(url)
         # Errors (a region-locked or deleted post) reach the user as they are.
-        _extract_info_sync(url, job_id=job_id)
+        info = _extract_info_sync(url, job_id=job_id)
         reused = self._download_from_analysis(opts, url, title_hint, primary,
                                               job_id=job_id)
         if reused is not None:
             return reused
-        if not _has_video_formats(_meta_cache_get(url, max_age=DOWNLOAD_REUSE_TTL)):
+        # Decided on what this extraction returned, never on a cache re-read
+        # (empty or evicted would read as "no video"): fail closed.
+        if _positively_videoless(info):
             logger.info("region proxy: no video formats, small media via the ladder: %s",
                         redact.url(url, 80))
             return None

@@ -286,42 +286,128 @@ VIDEO = {"_type": "video", "id": "9", "title": "v", "formats": [
 
 class _Ladder(_Reuse):
     ladder: list = []
+    write_bytes = 300_000  # a slideshow soundtrack
 
     def extract_info(self, url, download=False):
         _Ladder.ladder.append(dict(self.opts))
+        out = self.opts.get("outtmpl")
+        if out and _Ladder.write_bytes:
+            from pathlib import Path
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            (Path(out).parent / "s.m4a").write_bytes(b"x" * _Ladder.write_bytes)
         return {"id": "8", "title": "s", "ext": "m4a"}
 
 
 @pytest.fixture
-def slideshow_or_video(pool, monkeypatch):
-    def use(info):
+def slideshow_or_video(pool, monkeypatch, tmp_path):
+    state = {"outtmpl": str(tmp_path / "job" / "%(title)s.%(ext)s")}
+
+    def use(info, *, cache=True):
         def fake_extract(url, job_id=""):
-            dl._meta_cache_put(url, dict(info))
+            if cache and info is not None:
+                dl._meta_cache_put(url, dict(info))
             return info
         monkeypatch.setattr(dl, "_extract_info_sync", fake_extract)
         _Reuse.seen, _Reuse.fail_reuse, _Ladder.ladder = [], 99, []
+        _Ladder.write_bytes = 300_000
         monkeypatch.setattr(dl.yt_dlp, "YoutubeDL", _Ladder)
+        return state
     return use
 
 
-def test_a_slideshow_whose_audio_cannot_be_reused_goes_through_the_ladder(slideshow_or_video):
-    slideshow_or_video(SLIDESHOW)
-    info, _, _ = _download()
+def _download_to(outtmpl):
+    mgr = dl.DownloadManager.__new__(dl.DownloadManager)
+    opts = {"proxy": rp.proxies()[0], "_region_proxy": True, "format": "b",
+            "http_headers": {}, "outtmpl": outtmpl}
+    return mgr._extract_with_format_fallback(opts, URL, "t", job_id="r2")
+
+
+def _proxied_ladder():
+    return [o for o in _Ladder.ladder if o.get("proxy")]
+
+
+def test_a_slideshow_whose_audio_cannot_be_reused_goes_through_the_capped_ladder(
+        slideshow_or_video):
+    st = slideshow_or_video(SLIDESHOW)
+    info, _, _ = _download_to(st["outtmpl"])
     assert info["title"] == "s"
-    assert _Ladder.ladder and _Ladder.ladder[0].get("proxy") in rp.proxies()
+    lad = _proxied_ladder()
+    assert lad and lad[0]["proxy"] in rp.proxies()
+    assert lad[0]["max_filesize"] == dl.REGION_PROXY_MEDIA_CAP_BYTES
 
 
-def test_a_video_is_never_handed_to_the_proxied_ladder(slideshow_or_video):
-    slideshow_or_video(VIDEO)
+def test_a_photo_post_without_formats_but_with_images_may_use_the_ladder(slideshow_or_video):
+    photos = {"_type": "video", "id": "8", "title": "p", "formats": [],
+              "thumbnails": [{"url": "https://p16.tiktokcdn.com/1.jpg"}]}
+    st = slideshow_or_video(photos)
+    _download_to(st["outtmpl"])
+    assert _proxied_ladder() and _proxied_ladder()[0]["max_filesize"] == dl.REGION_PROXY_MEDIA_CAP_BYTES
+
+
+@pytest.mark.parametrize("info", [
+    VIDEO,                                                                 # real video
+    {"_type": "video", "id": "9", "title": "x",                            # vcodec missing
+     "formats": [{"url": "https://v16.tiktokcdn.com/v.mp4", "ext": "mp4"}]},
+    {"_type": "video", "id": "9", "title": "x", "formats": [               # one unknown
+        {"url": "https://a/a.m4a", "vcodec": "none"}, {"url": "https://v/v.mp4"}]},
+    {"_type": "playlist", "id": "9", "title": "x",                         # entries: unknown
+     "entries": [VIDEO], "thumbnails": [{"url": "https://p/1.jpg"}]},
+    {"_type": "video", "id": "9", "title": "x", "formats": [],             # a bare url
+     "url": "https://v16.tiktokcdn.com/v.mp4", "thumbnails": [{"url": "https://p/1.jpg"}]},
+    None,                                                                  # nothing returned
+])
+def test_anything_not_positively_videoless_fails_closed(slideshow_or_video, info):
+    st = slideshow_or_video(info)
     with pytest.raises(dl.yt_dlp.utils.DownloadError):
-        _download()
-    assert _Ladder.ladder == []
+        _download_to(st["outtmpl"])
+    assert _proxied_ladder() == []
 
 
-def test_has_video_formats():
-    assert dl._has_video_formats(VIDEO) and not dl._has_video_formats(SLIDESHOW)
-    assert dl._has_video_formats({"formats": [{"url": "x", "height": 720}]})
-    assert not dl._has_video_formats({"formats": []}) and not dl._has_video_formats(None)
+def test_the_returned_extraction_decides_not_a_cache_reread(slideshow_or_video):
+    # The extraction says video; an empty or evicted cache must not read as
+    # "no video formats" and open the proxied ladder.
+    st = slideshow_or_video(VIDEO, cache=False)
+    with pytest.raises(dl.yt_dlp.utils.DownloadError):
+        _download_to(st["outtmpl"])
+    assert _proxied_ladder() == []
+
+
+def test_an_extraction_failure_fails_closed(slideshow_or_video, monkeypatch):
+    st = slideshow_or_video(SLIDESHOW)
+    dl._meta_cache_put(URL, dict(SLIDESHOW))  # a cached entry whose reuse fails
+
+    def broken(url, job_id=""):
+        raise dl.yt_dlp.utils.DownloadError("ERROR: [TikTok] 7: Unable to extract universal data")
+
+    monkeypatch.setattr(dl, "_extract_info_sync", broken)
+    with pytest.raises(dl.yt_dlp.utils.DownloadError, match="universal data"):
+        _download_to(st["outtmpl"])
+    assert _proxied_ladder() == []
+
+
+def test_a_tripped_size_cap_says_so(slideshow_or_video):
+    st = slideshow_or_video(SLIDESHOW)
+    _Ladder.write_bytes = 0  # max_filesize: yt-dlp skipped the file
+    with pytest.raises(dl.yt_dlp.utils.DownloadError) as ei:
+        _download_to(st["outtmpl"])
+    out = dl.DownloadManager._friendly_error(str(ei.value))
+    assert "MB" in out and "proxy" not in out.lower()
+
+
+def test_the_cap_refuses_a_known_large_file_before_any_byte(slideshow_or_video):
+    st = slideshow_or_video(SLIDESHOW)
+    _download_to(st["outtmpl"])
+    mf = _proxied_ladder()[0]["match_filter"]
+    with pytest.raises(dl.JobRefused):
+        mf({"filesize": dl.REGION_PROXY_MEDIA_CAP_BYTES + 1, "url": "https://a/a.m4a"})
+
+
+def test_videoless_needs_positive_evidence():
+    assert dl._positively_videoless(SLIDESHOW)
+    assert not dl._positively_videoless(VIDEO)
+    assert not dl._positively_videoless(None)
+    assert not dl._positively_videoless({"formats": [{"url": "x"}]})
+    assert not dl._positively_videoless({"formats": []})  # nothing to show for it
 
 
 # ------------------------------------------- tracebacks in the download handler

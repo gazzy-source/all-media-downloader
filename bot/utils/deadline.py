@@ -135,6 +135,33 @@ def _parse_family(raw: str | None) -> str:
 # that cannot reach IPv6.
 _PROXY_FAMILY = _parse_family(os.getenv("PROXY_IP_FAMILY"))
 
+# When a SOCKS connect to an IPv6 literal fails (WARP's IPv6 exit is down),
+# IPv6 sits out this long process-wide and the guard hands out IPv4 instead,
+# so the callers' existing retries reconnect without an operator.
+V6_BENCH_SECONDS = 600
+_v6_lock = threading.Lock()
+_v6_bad_until = 0.0
+
+
+def _v6_benched() -> bool:
+    return time.monotonic() < _v6_bad_until
+
+
+def _bench_v6(reason: object) -> None:
+    global _v6_bad_until
+    with _v6_lock:
+        was = _v6_benched()
+        _v6_bad_until = time.monotonic() + V6_BENCH_SECONDS
+    if not was:
+        logger.warning("SOCKS connect over IPv6 failed (%s): using IPv4 for %ss",
+                       type(reason).__name__, V6_BENCH_SECONDS)
+
+
+def _reset_v6_for_tests() -> None:
+    global _v6_bad_until
+    with _v6_lock:
+        _v6_bad_until = 0.0
+
 
 def _resolve_all(host: str, port) -> list[str]:
     """Every address of `host`, IPv6 included even when the OS ranks it last."""
@@ -148,14 +175,15 @@ def _resolve_all(host: str, port) -> list[str]:
     return list(dict.fromkeys(str(a) for a in addrs))
 
 
-def check_destination(address):
+def check_destination(address, *, prefer_v4: bool = False):
     """
     The FINAL destination of a proxied connection (yt-dlp's SOCKS socket):
     the plain connect only sees the proxy, which is allowed, so a redirect to
     a private address through the proxy went unchecked. A host name is
     resolved here, every address must be public, and a checked IP literal is
     returned so the proxy cannot re-resolve the name (DNS rebinding) — IPv6
-    first unless PROXY_IP_FAMILY=4 (see _PROXY_FAMILY).
+    first unless PROXY_IP_FAMILY=4 (see _PROXY_FAMILY), `prefer_v4` is set
+    (a SOCKS4 proxy) or IPv6 is benched after a failed connect.
     Fails closed: a guarded thread never sends an unchecked name.
     """
     allowed = getattr(_local, "public", None)
@@ -183,7 +211,8 @@ def check_destination(address):
         raise PrivateAddressRefused(str(e)) from None
     v6 = [a for a in addrs if ":" in a]
     v4 = [a for a in addrs if ":" not in a]
-    ordered = (v4 + v6) if _PROXY_FAMILY == "4" else (v6 + v4)
+    v4_first = prefer_v4 or _PROXY_FAMILY == "4" or _v6_benched()
+    ordered = (v4 + v6) if v4_first else (v6 + v4)
     return (ordered[0], port, *address[2:])
 
 
@@ -205,8 +234,23 @@ def install_socks_guard(socks=None) -> bool:
         if getattr(orig, "_dest_guard", False):
             continue
 
-        def guarded(self, address, _orig=orig):
-            return _orig(self, check_destination(address))
+        def guarded(self, address, _orig=orig, _name=name):
+            proxy = getattr(self, "_proxy", None)
+            # SOCKS4/4a has no IPv6 address type.
+            socks4 = proxy is not None and getattr(proxy, "type", None) in (0, 1)
+            dest = check_destination(address, prefer_v4=socks4)
+            v6 = isinstance(dest, tuple) and bool(dest) and ":" in str(dest[0])
+            try:
+                result = _orig(self, dest)
+            except DeadlineExceeded:
+                raise  # our own limit, not the network
+            except OSError as e:  # yt-dlp's ProxyError/Socks5Error are OSErrors
+                if v6:
+                    _bench_v6(e)
+                raise
+            if v6 and _name == "connect_ex" and result not in (0, None):
+                _bench_v6(OSError(result))
+            return result
 
         guarded._dest_guard = True
         guarded.__name__ = name

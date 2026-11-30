@@ -10,6 +10,9 @@ Health endpoint for Uptime Kuma.
 "degraded" (503) when it runs but something it depends on is broken:
   - polling stopped, the PO-token provider or the WARP proxy is unreachable,
   - the YouTube warm-up failed 2 times in a row, or the disk is nearly full.
+"restart_pending" (503) when everything works but the bot runs an older commit
+than the checkout on disk (pulled, never restarted): green means the deployed
+code is the code serving users.
 
 Results are cached for a few seconds: each check costs a subprocess and two
 local connections, and this endpoint must stay cheap to poll.
@@ -94,6 +97,28 @@ def proxy_up() -> bool:
         return False
 
 
+def _load_version():
+    """bot/utils/version.py, loaded by path: this server must not import the bot."""
+    import importlib.util
+
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_bot_version", APP / "bot" / "utils" / "version.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.repo_commit
+    except Exception:  # noqa: BLE001 - an unreadable checkout never pages anyone
+        return lambda root: None
+
+
+_repo_commit = _load_version()
+
+
+def disk_commit() -> str | None:
+    """The commit checked out on disk (what a restart would run)."""
+    return _repo_commit(APP)
+
+
 def service_active() -> bool:
     try:
         r = subprocess.run(["systemctl", "is-active", "--quiet", SERVICE],
@@ -134,8 +159,16 @@ def check() -> tuple[int, dict]:
             warmup_fail_streak = 2  # invalid data must not report healthy
     except (TypeError, ValueError, OverflowError):
         warmup_fail_streak = 2
+    running = hb.get("commit") if isinstance(hb.get("commit"), str) else None
+    on_disk = disk_commit()
+    # Pulled but not restarted: the bot still serves the old code. Unknown on
+    # either side (an older bot, an unreadable checkout) is never flagged.
+    restart_pending = bool(running and on_disk and running != on_disk)
     checks = {
         "active": active,
+        "commit": running[:7] if running else None,
+        "on_disk": on_disk[:7] if on_disk else None,
+        "restart_pending": restart_pending,
         "heartbeat_age_s": round(age) if age is not None else None,
         "polling": bool(hb.get("polling")),
         "pot_provider": pot_provider_up(),
@@ -147,7 +180,8 @@ def check() -> tuple[int, dict]:
     degraded = not (checks["polling"] and checks["pot_provider"] and checks["proxy"]
                     and checks["youtube_warmup_fail_streak"] < 2
                     and free >= MIN_FREE_BYTES)
-    status = "down" if not alive else ("degraded" if degraded else "ok")
+    status = ("down" if not alive else "degraded" if degraded
+              else "restart_pending" if restart_pending else "ok")
     return (200 if status == "ok" else 503), {"status": status, "service": SERVICE, **checks}
 
 

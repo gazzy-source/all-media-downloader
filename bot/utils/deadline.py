@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os
 import socket
 import ssl
 import subprocess
@@ -120,13 +121,41 @@ def _check_address(address) -> None:
         raise PrivateAddressRefused(str(e)) from None
 
 
+def _parse_family(raw: str | None) -> str:
+    """PROXY_IP_FAMILY: "auto" (prefer IPv6), "6" or "4"; anything else is auto."""
+    v = (raw or "").strip().lower().removeprefix("ipv")
+    return v if v in ("4", "6") else "auto"
+
+
+# Which address family the SOCKS guard hands the proxy. Through WARP the exit
+# IP follows it: an IPv4 literal leaves over WARP's IPv4 exit, an IPv6 one
+# over its IPv6 exit. Measured 2026-11-29: YouTube walled WARP's IPv4 exit for
+# every cookieless client while the IPv6 exit passed in 2.6-4.6 s — and this
+# box has no IPv6 of its own, so the OS orders IPv4 first. Set 4 for a proxy
+# that cannot reach IPv6.
+_PROXY_FAMILY = _parse_family(os.getenv("PROXY_IP_FAMILY"))
+
+
+def _resolve_all(host: str, port) -> list[str]:
+    """Every address of `host`, IPv6 included even when the OS ranks it last."""
+    addrs = [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    if _PROXY_FAMILY != "4" and not any(":" in a for a in addrs):
+        try:  # an IPv4-only box may leave AAAA answers out of the plain lookup
+            addrs += [i[4][0] for i in socket.getaddrinfo(
+                host, port, socket.AF_INET6, socket.SOCK_STREAM)]
+        except OSError:
+            pass
+    return list(dict.fromkeys(str(a) for a in addrs))
+
+
 def check_destination(address):
     """
     The FINAL destination of a proxied connection (yt-dlp's SOCKS socket):
     the plain connect only sees the proxy, which is allowed, so a redirect to
     a private address through the proxy went unchecked. A host name is
-    resolved here, every address must be public, and the checked IP literal
-    is returned so the proxy cannot re-resolve the name (DNS rebinding).
+    resolved here, every address must be public, and a checked IP literal is
+    returned so the proxy cannot re-resolve the name (DNS rebinding) — IPv6
+    first unless PROXY_IP_FAMILY=4 (see _PROXY_FAMILY).
     Fails closed: a guarded thread never sends an unchecked name.
     """
     allowed = getattr(_local, "public", None)
@@ -142,7 +171,7 @@ def check_destination(address):
         addrs = [host]
     except ValueError:
         try:
-            addrs = [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+            addrs = _resolve_all(host, port)
         except OSError as e:
             raise PrivateAddressRefused(f"{host}: does not resolve ({e})") from None
         if not addrs:
@@ -152,7 +181,10 @@ def check_destination(address):
             _require_global(str(a), host)
     except UnsafeURLError as e:
         raise PrivateAddressRefused(str(e)) from None
-    return (str(addrs[0]), port, *address[2:])
+    v6 = [a for a in addrs if ":" in a]
+    v4 = [a for a in addrs if ":" not in a]
+    ordered = (v4 + v6) if _PROXY_FAMILY == "4" else (v6 + v4)
+    return (ordered[0], port, *address[2:])
 
 
 def install_socks_guard(socks=None) -> bool:

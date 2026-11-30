@@ -135,6 +135,49 @@ def _parse_family(raw: str | None) -> str:
 # that cannot reach IPv6.
 _PROXY_FAMILY = _parse_family(os.getenv("PROXY_IP_FAMILY"))
 
+# When a SOCKS connect to an IPv6 literal fails (WARP's IPv6 exit is down),
+# IPv6 sits out this long process-wide and the guard hands out IPv4 instead,
+# so the callers' existing retries reconnect without an operator.
+V6_BENCH_SECONDS = 600
+_v6_lock = threading.Lock()
+_v6_bad_until = 0.0
+
+
+def _v6_benched() -> bool:
+    return time.monotonic() < _v6_bad_until
+
+
+def _bench_v6(reason: object) -> None:
+    global _v6_bad_until
+    with _v6_lock:
+        was = _v6_benched()
+        _v6_bad_until = time.monotonic() + V6_BENCH_SECONDS
+    if not was:
+        logger.warning("SOCKS connect over IPv6 failed (%s): using IPv4 for %ss",
+                       type(reason).__name__, V6_BENCH_SECONDS)
+
+
+# SOCKS5 replies that mean "I can't reach that address": general failure,
+# network unreachable, host unreachable, address type not supported. Not 5
+# (that destination refused), 2 (ruleset) or the auth codes: about the proxy
+# or the one host, not about IPv6.
+_V6_UNREACHABLE_CODES = frozenset({0x01, 0x03, 0x04, 0x08})
+
+
+def _ipv6_unreachable(e: OSError) -> bool:
+    """A SOCKS5 reply, after the handshake, that the destination is out of reach."""
+    try:
+        from yt_dlp.socks import Socks5Error
+    except Exception:  # noqa: BLE001 - layout changed: never bench on a guess
+        return False
+    return isinstance(e, Socks5Error) and e.errno in _V6_UNREACHABLE_CODES
+
+
+def _reset_v6_for_tests() -> None:
+    global _v6_bad_until
+    with _v6_lock:
+        _v6_bad_until = 0.0
+
 
 def _resolve_all(host: str, port) -> list[str]:
     """Every address of `host`, IPv6 included even when the OS ranks it last."""
@@ -148,14 +191,15 @@ def _resolve_all(host: str, port) -> list[str]:
     return list(dict.fromkeys(str(a) for a in addrs))
 
 
-def check_destination(address):
+def check_destination(address, *, prefer_v4: bool = False):
     """
     The FINAL destination of a proxied connection (yt-dlp's SOCKS socket):
     the plain connect only sees the proxy, which is allowed, so a redirect to
     a private address through the proxy went unchecked. A host name is
     resolved here, every address must be public, and a checked IP literal is
     returned so the proxy cannot re-resolve the name (DNS rebinding) — IPv6
-    first unless PROXY_IP_FAMILY=4 (see _PROXY_FAMILY).
+    first unless PROXY_IP_FAMILY=4 (see _PROXY_FAMILY), `prefer_v4` is set
+    (a SOCKS4 proxy) or IPv6 is benched after a failed connect.
     Fails closed: a guarded thread never sends an unchecked name.
     """
     allowed = getattr(_local, "public", None)
@@ -183,7 +227,8 @@ def check_destination(address):
         raise PrivateAddressRefused(str(e)) from None
     v6 = [a for a in addrs if ":" in a]
     v4 = [a for a in addrs if ":" not in a]
-    ordered = (v4 + v6) if _PROXY_FAMILY == "4" else (v6 + v4)
+    v4_first = prefer_v4 or _PROXY_FAMILY == "4" or _v6_benched()
+    ordered = (v4 + v6) if v4_first else (v6 + v4)
     return (ordered[0], port, *address[2:])
 
 
@@ -206,7 +251,21 @@ def install_socks_guard(socks=None) -> bool:
             continue
 
         def guarded(self, address, _orig=orig):
-            return _orig(self, check_destination(address))
+            proxy = getattr(self, "_proxy", None)
+            # SOCKS4/4a has no IPv6 address type.
+            socks4 = proxy is not None and getattr(proxy, "type", None) in (0, 1)
+            dest = check_destination(address, prefer_v4=socks4)
+            v6 = isinstance(dest, tuple) and bool(dest) and ":" in str(dest[0])
+            try:
+                return _orig(self, dest)
+            except OSError as e:
+                # Only the proxy's own reply after a good handshake says the
+                # IPv6 destination is out of reach. A refused or hung proxy
+                # (127.0.0.1:40000 down), our own deadline, or a connect_ex
+                # errno (the proxy connect, before any handshake) does not.
+                if v6 and _ipv6_unreachable(e):
+                    _bench_v6(e)
+                raise
 
         guarded._dest_guard = True
         guarded.__name__ = name

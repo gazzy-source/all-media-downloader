@@ -12,6 +12,7 @@ import shutil
 import socket
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -70,6 +71,37 @@ logger = logging.getLogger(__name__)
 # Four: 7 of the 10 free proxies exit in the US, and a post blocked there may
 # open from the UK, Spain or Germany.
 REGION_PROXY_ATTEMPTS = 4
+
+# How a failure through a region proxy is read (lower-cased substrings).
+# Our own deadline or ✖ Cancel (bot.utils.deadline.DeadlineExceeded's text).
+_REGION_ABORT = ("job took too long", "cancelled")
+# About the proxy: it is down, refuses us, or exits in the blocked country
+# (TikTok's India ban notice names India).
+_REGION_PROXY_FAULT = (
+    "proxyerror", "proxy error", "unable to connect to proxy", "407", "tunnel",
+    "connection refused", "connection reset", "connection was reset",
+    "timed out", "socks", "in india",
+)
+# About the post, the same from every country: trying more proxies only spends
+# the metered plan and the user's time.
+_REGION_PERMANENT = (
+    "video not available", "status code 102", "unsupported url", "private",
+    "has been removed", "been deleted",
+)
+
+
+def _region_failure(message: str) -> str:
+    """"abort", "post" (blocked in this proxy's country), "proxy", "permanent" or "other"."""
+    low = (message or "").lower()
+    if any(m in low for m in _REGION_ABORT):
+        return "abort"
+    if "blocked from accessing this post" in low:
+        return "post"
+    if any(m in low for m in _REGION_PROXY_FAULT):
+        return "proxy"
+    if any(m in low for m in _REGION_PERMANENT):
+        return "permanent"
+    return "other"
 
 ProgressCallback = Callable[[float, str], Any]
 
@@ -1505,6 +1537,73 @@ def _slim(info: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in info.items() if k not in _HEAVY_KEYS}
 
 
+def _log_failure(message: str, *args: Any) -> None:
+    """
+    logger.exception, with the traceback passed through redact.secrets: a
+    yt-dlp error can quote the proxy URL, and a region proxy's carries its
+    credentials. Call it from inside an except block.
+    """
+    tb = redact.secrets(traceback.format_exc())
+    logger.error(message + "\n%s", *args, tb)
+
+
+# A post that positively has no video (a TikTok photo slideshow) may fetch its
+# small media through a region proxy; this caps it, so a misclassified post
+# can't pull a large file through the metered plan.
+REGION_PROXY_MEDIA_CAP_BYTES = 8 * 1024 * 1024
+REGION_PROXY_CAP_MESSAGE = (
+    f"This post's media is over the {REGION_PROXY_MEDIA_CAP_BYTES // (1024 * 1024)} MB "
+    "the bot fetches for this site, so it can't be downloaded."
+)
+
+
+def _positively_videoless(info: Any) -> bool:
+    """
+    True only with positive evidence that an extraction has no video: every
+    format explicitly vcodec "none" (a slideshow's soundtrack), or no formats,
+    no media URL of its own, and images. None, entries, a missing or unknown
+    vcodec: False (fail closed).
+    """
+    if not isinstance(info, dict) or info.get("_type", "video") != "video":
+        return False
+    if info.get("entries"):
+        return False
+    formats = info.get("formats")
+    if formats:
+        return all(isinstance(f, dict) and f.get("vcodec") == "none" for f in formats)
+    return not info.get("url") and bool(info.get("thumbnails") or info.get("images"))
+
+
+def _region_cap_filter(inner: Callable[..., Any] | None) -> Callable[..., Any]:
+    """match_filter that refuses a file known to be over the region-proxy cap."""
+    def match(info: dict[str, Any], *, incomplete: bool = False) -> Any:
+        if not incomplete:
+            size = info.get("filesize") or info.get("filesize_approx")
+            if size and size > REGION_PROXY_MEDIA_CAP_BYTES:
+                raise JobRefused(REGION_PROXY_CAP_MESSAGE)
+        return inner(info, incomplete=incomplete) if inner else None
+    return match
+
+
+def _work_dir_has_media(opts: dict[str, Any]) -> bool:
+    """Whether the job's directory holds a finished, non-empty file."""
+    out = opts.get("outtmpl")
+    if not isinstance(out, str):
+        return False
+    d = Path(out).parent
+    try:
+        return any(f.is_file() and f.stat().st_size > 0
+                   and not f.name.endswith((".part", ".ytdl", ".temp"))
+                   for f in d.iterdir())
+    except OSError:
+        return False
+
+
+def _meta_cache_drop(url: str) -> None:
+    with _META_CACHE_LOCK:
+        _META_CACHE.pop(url.strip(), None)
+
+
 def _meta_cache_put(url: str, info: dict[str, Any]) -> None:
     key = url.strip()
     with _META_CACHE_LOCK:
@@ -1531,6 +1630,8 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
     flags = _platform_flags(host)
     is_yt = flags["yt"]
     job_cookies: list[Path] = []
+    # The region-proxy walk stops here, inside the caller's EXTRACT_TIMEOUT cap.
+    walk_deadline = time.monotonic() + max(5, EXTRACT_TIMEOUT - 5)
     try:
         # Disposable jar when cookies exist (safe concurrent + never mutates source)
         cookie = _cookie_jar_for_job()
@@ -1618,20 +1719,30 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
                     # that is about the proxy benches it; a per-post block
                     # says nothing about the proxy's health.
                     from bot.services import region_proxy
-
-                    def _about_proxy(msg: str) -> bool:
-                        return "blocked from accessing this post" not in msg.lower()
+                    from bot.utils import deadline as guard
 
                     tried = {base.get("proxy")}
-                    # Proxy failures stop at REGION_PROXY_ATTEMPTS; a per-post
-                    # block fails fast (~2 s) and may open in another country,
-                    # so it walks the whole pool (7 of 10 free proxies are US).
-                    proxy_failures = 0
-                    if _about_proxy(err):
+                    # A per-post block fails fast (~2 s) and may open in another
+                    # country, so it walks the whole pool (7 of 10 free proxies
+                    # are US); any other failure stops at REGION_PROXY_ATTEMPTS.
+                    # Only a proxy fault benches the proxy, and a permanent
+                    # content error or our own deadline/cancel ends the walk.
+                    attempts = 1
+                    kind = _region_failure(err)
+                    if kind == "proxy":
                         region_proxy.mark_bad(base.get("proxy"))
-                        proxy_failures = 1
                     for _ in range(len(region_proxy.proxies()) - 1):
-                        if proxy_failures >= REGION_PROXY_ATTEMPTS:
+                        if kind in ("permanent", "abort"):
+                            break
+                        if kind != "post" and attempts >= REGION_PROXY_ATTEMPTS:
+                            break
+                        if time.monotonic() > walk_deadline:
+                            logger.warning("region proxies: time budget spent after %s attempts",
+                                           attempts)
+                            break
+                        try:
+                            guard.check()
+                        except guard.DeadlineExceeded:
                             break
                         nxt = region_proxy.for_host(host, exclude=tried)
                         if not nxt:
@@ -1639,12 +1750,13 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
                         tried.add(nxt)
                         opts = dict(base)
                         opts["proxy"] = nxt
+                        attempts += 1
                         try:
                             info = _run(opts)
                         except yt_dlp.utils.DownloadError as e2:
-                            if _about_proxy(str(e2)):
+                            kind = _region_failure(str(e2))
+                            if kind == "proxy":
                                 region_proxy.mark_bad(nxt)
-                                proxy_failures += 1
                             e = e2
                             continue
                         _meta_cache_put(url, info)
@@ -2604,9 +2716,9 @@ class DownloadManager:
             msg = str(e).split("\n")[-1][:300]
             # Expected failures: keep logs light for speed/noise
             if self._looks_like_image_only_error(msg) or "403" in msg.lower():
-                logger.warning("Download error for %s: %s", redact.url(url), msg[:160])
+                logger.warning("Download error for %s: %s", redact.url(url), redact.secrets(msg)[:160])
             else:
-                logger.exception("Download error for %s", redact.url(url))
+                _log_failure("Download error for %s", redact.url(url))
             self._cleanup_dir(work_dir)
             return DownloadResult(success=False, error=self._friendly_error(msg), mode=mode, quality=quality)
         except Exception as e:
@@ -2615,7 +2727,7 @@ class DownloadManager:
                 logger.info("Download cancelled: %s", redact.url(url))
                 self._cleanup_dir(work_dir)
                 return DownloadResult(success=False, error=CANCELLED, mode=mode, quality=quality)
-            logger.exception("Unexpected download failure for %s", redact.url(url))
+            _log_failure("Unexpected download failure for %s", redact.url(url))
             self._cleanup_dir(work_dir)
             raw = str(e).strip() or f"{type(e).__name__}: {e!r}"
             return DownloadResult(
@@ -2675,15 +2787,22 @@ class DownloadManager:
             strategies = [{}, {"drop_impersonate": True}]
             orig_indices = [0, 1]
 
-        if opts.get("_region_proxy") and _meta_cache_get(url, max_age=DOWNLOAD_REUSE_TTL) is None:
-            # Extract through the region proxy first, so the media can come
-            # straight from the CDN below instead of through the proxy.
-            try:
-                _extract_info_sync(url, job_id=job_id)
-            except Exception as e:  # noqa: BLE001 - the ladder below retries
-                logger.warning("region-proxy extraction failed: %s", str(e).splitlines()[-1][:120])
-        reused = self._download_from_analysis(opts, url, title_hint, primary,
-                                              job_id=job_id)
+        region_small = False
+        if opts.get("_region_proxy"):
+            reused = self._download_region_proxied(opts, url, title_hint, primary,
+                                                   job_id=job_id)
+            if reused is None:
+                # Only a fresh extraction that positively shows no video (a
+                # TikTok photo slideshow's soundtrack or images, a few hundred
+                # KB): the ladder below may fetch it through the region proxy,
+                # capped so a misread post can't pull a large file through it.
+                region_small = True
+                opts = dict(opts)
+                opts["max_filesize"] = REGION_PROXY_MEDIA_CAP_BYTES
+                opts["match_filter"] = _region_cap_filter(opts.get("match_filter"))
+        else:
+            reused = self._download_from_analysis(opts, url, title_hint, primary,
+                                                  job_id=job_id)
         if reused is not None:
             return reused
 
@@ -2815,6 +2934,9 @@ class DownloadManager:
                                     fmt[:40],
                                     bool(attempt_opts.get("cookiefile")),
                                 )
+                        if region_small and not _work_dir_has_media(opts):
+                            # max_filesize: yt-dlp skipped or aborted the file.
+                            raise JobRefused(REGION_PROXY_CAP_MESSAGE)
                         return info, prepared, title
                 except yt_dlp.utils.DownloadError as e:
                     last_err = e
@@ -2965,6 +3087,45 @@ class DownloadManager:
         if last_err:
             raise last_err
         raise RuntimeError("Download failed with all format selectors.")
+
+    def _download_region_proxied(
+        self, opts: dict[str, Any], url: str, title_hint: str, primary: str,
+        job_id: str = "",
+    ) -> tuple[dict[str, Any], str, str] | None:
+        """
+        A geo-blocked host (REGION_PROXY_HOSTS): the page goes through a region
+        proxy, video never does. The plan is metered (1 GB/month) and the
+        CDN serves this country, so the file comes from the extraction's own
+        URLs, directly. A cached extraction is used only while it is fresh
+        (META_CACHE_TTL: signed CDN URLs expire); when its media can't be
+        fetched, one fresh extraction and one more try, then the job fails
+        rather than pulling the file through the proxy. A post with no video
+        formats (a slideshow's soundtrack) returns None instead: the caller's
+        ladder may fetch that small file through the proxy.
+        """
+        if _meta_cache_get(url) is not None:
+            reused = self._download_from_analysis(opts, url, title_hint, primary,
+                                                  job_id=job_id)
+            if reused is not None:
+                return reused
+        _meta_cache_drop(url)
+        # Errors (a region-locked or deleted post) reach the user as they are.
+        info = _extract_info_sync(url, job_id=job_id)
+        reused = self._download_from_analysis(opts, url, title_hint, primary,
+                                              job_id=job_id)
+        if reused is not None:
+            return reused
+        # Decided on what this extraction returned, never on a cache re-read
+        # (empty or evicted would read as "no video"): fail closed.
+        if _positively_videoless(info):
+            logger.info("region proxy: no video formats, small media via the ladder: %s",
+                        redact.url(url, 80))
+            return None
+        name = platform_from_url(url)
+        name = name if name and name != "Unknown" else "This site"
+        raise yt_dlp.utils.DownloadError(
+            f"{name}'s video file couldn't be fetched from the bot's server right now. "
+            "Please try again later.")
 
     def _download_from_analysis(
         self, opts: dict[str, Any], url: str, title_hint: str, primary: str,
@@ -3424,8 +3585,9 @@ class DownloadManager:
         # is only available to Music Premium members"), but not when it carries
         # the server's own plumbing — proxy URLs, internal IPs, curl codes or
         # file paths tell a stranger how the bot is wired.
-        if _INTERNAL_DETAIL_RE.search(msg):
-            logger.info("Withheld internal error detail from user: %s", msg[:200])
+        if _INTERNAL_DETAIL_RE.search(msg) or redact.secrets(msg) != msg:
+            logger.info("Withheld internal error detail from user: %s",
+                        redact.secrets(msg)[:200])
             return (
                 "The download failed on the server side. Please try again in a "
                 "moment, or send a different link."

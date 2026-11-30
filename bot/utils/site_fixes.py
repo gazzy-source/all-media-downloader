@@ -83,8 +83,7 @@ def install_snapchat_fix(snapchat=None) -> bool:
                 raise
         video_id = self._match_id(url)
         webpage = self._download_webpage(url, video_id)
-        info = self._search_json_ld(webpage, video_id, expected_type="VideoObject",
-                                    default={}) or {}
+        info = _json_ld_for(self, webpage, video_id)
         if not info.get("url"):
             raise ExtractorError("This Snapchat page has no video", expected=True)
         info.update(id=video_id, ext=info.get("ext") or "mp4")
@@ -97,6 +96,37 @@ def install_snapchat_fix(snapchat=None) -> bool:
     _real_extract._orig = orig  # what the canary test inspects
     ie._real_extract = _real_extract
     return True
+
+
+def _video_objects(node):
+    """Every schema.org VideoObject in a JSON-LD value (lists and @graph included)."""
+    if isinstance(node, list):
+        for x in node:
+            yield from _video_objects(x)
+    elif isinstance(node, dict):
+        t = node.get("@type")
+        if t == "VideoObject" or (isinstance(t, list) and "VideoObject" in t):
+            yield node
+        yield from _video_objects(node.get("@graph"))
+
+
+def _json_ld_for(ie, webpage: str, video_id: str) -> dict:
+    """
+    The page's VideoObject as an info dict. With several on the page (related
+    Spotlights), the one whose contentUrl/embedUrl/url names this video;
+    otherwise the first, as yt-dlp's _search_json_ld would pick.
+    """
+    try:
+        objs = [o for blob in ie._yield_json_ld(webpage, video_id, fatal=False, default=None) or []
+                for o in _video_objects(blob)]
+    except Exception:  # noqa: BLE001 - yt-dlp helper changed: fall back to its own pick
+        objs = []
+    mine = [o for o in objs
+            if any(video_id in str(o.get(k) or "") for k in ("contentUrl", "embedUrl", "url"))]
+    if mine or len(objs) > 1:
+        return ie._json_ld((mine or objs)[0], video_id, fatal=False,
+                           expected_type="VideoObject") or {}
+    return ie._search_json_ld(webpage, video_id, expected_type="VideoObject", default={}) or {}
 
 
 def install_all() -> dict[str, bool]:

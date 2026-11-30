@@ -55,6 +55,7 @@ def test_missing_extractor_turns_the_fix_off():
     assert site_fixes.install_tumblr_fix(type("m", (), {})) is False
 
 
+@pytest.mark.canary
 def test_yt_dlp_still_builds_the_old_address():
     """Canary: when yt-dlp stops using <blog>.tumblr.com/post/, drop this fix."""
     import inspect

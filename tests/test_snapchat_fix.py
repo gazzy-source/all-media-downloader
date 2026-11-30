@@ -70,6 +70,7 @@ def test_missing_extractor_turns_the_fix_off():
     assert site_fixes.install_snapchat_fix(type("m", (), {})) is False
 
 
+@pytest.mark.canary
 def test_yt_dlp_still_reads_next_data():
     """Canary: once yt-dlp stops relying on __NEXT_DATA__, drop this fix."""
     import inspect
@@ -80,3 +81,22 @@ def test_yt_dlp_still_reads_next_data():
     fn = getattr(fn, "_orig", fn)  # the fix wraps it once bot.services.downloader is imported
     assert "_search_nextjs_data" in inspect.getsource(fn), \
         "yt-dlp changed the Snapchat extractor: remove site_fixes.install_snapchat_fix"
+
+
+def test_several_video_objects_pick_the_one_for_this_video():
+    vid = "W7_EDlXWTBiXAEEniNoMPwAAYY2"
+    other = {**LD, "contentUrl": "https://cf-st.sc-cdn.net/d/other.27.mp4",
+             "url": "https://www.snapchat.com/spotlight/SOMEONE_ELSE"}
+    mine = {**LD, "contentUrl": "https://cf-st.sc-cdn.net/d/mine.27.mp4",
+            "embedUrl": f"https://www.snapchat.com/embed/spotlight/{vid}"}
+    page = "".join(f'<script type="application/ld+json">{json.dumps(o)}</script>'
+                   for o in (other, mine))
+    info = _run(_ie_class(page=f"<html><head>{page}</head></html>"))
+    assert info["url"] == mine["contentUrl"]
+
+
+def test_several_unrelated_video_objects_keep_the_first():
+    a = {**LD, "contentUrl": "https://cf-st.sc-cdn.net/d/a.mp4"}
+    b = {**LD, "contentUrl": "https://cf-st.sc-cdn.net/d/b.mp4"}
+    page = "".join(f'<script type="application/ld+json">{json.dumps(o)}</script>' for o in (a, b))
+    assert _run(_ie_class(page=f"<html>{page}</html>"))["url"] == a["contentUrl"]

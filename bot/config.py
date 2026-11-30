@@ -97,13 +97,15 @@ else:
     COOKIES_FILE = None
 
 PROXY: str | None = os.getenv("PROXY") or None
-# Optional allowlist: route ONLY these hosts through PROXY (substring match on
-# the URL host). Residential proxies bill per GB and video is heavy, so on a
+# Optional allowlist: route ONLY these hosts through PROXY. Each entry is a
+# domain matched against the URL's real hostname: the domain itself or any
+# subdomain ("youtube.com" covers www.youtube.com and music.youtube.com; a
+# bare fragment such as "youtube" matches nothing). Residential proxies bill per GB and video is heavy, so on a
 # datacenter VPS you usually want to proxy just the platforms that block the
 # server's IP and let everything else go out directly.
 # Empty/unset = proxy everything (previous behaviour).
 def parse_proxy_hosts(raw: str | None) -> tuple[str, ...]:
-    """Split a PROXY_HOSTS value into a normalised tuple of host fragments."""
+    """Split a PROXY_HOSTS value into a normalised tuple of domains."""
     return tuple(h.strip().lower() for h in (raw or "").split(",") if h.strip())
 
 
@@ -428,9 +430,16 @@ SUPPORTED_PLATFORMS = [
 # anonymous route left, Rumble blocks datacenter and WARP IPs, and Vimeo's
 # anonymous streams are DRM-protected at download time. Clear an entry once
 # it works again (TikTok: once region proxies are configured).
-PLATFORMS_UNAVAILABLE: frozenset[str] = frozenset(
-    x.strip().lower() for x in os.getenv(
-        "PLATFORMS_UNAVAILABLE", "TikTok,Reddit,Rumble,Vimeo").split(",") if x.strip())
+PLATFORMS_UNAVAILABLE_DEFAULT = "TikTok,Reddit,Rumble,Vimeo"
+
+
+def parse_platform_list(raw: str | None) -> frozenset[str]:
+    """A comma list of platform names, lower-cased; blanks dropped."""
+    return frozenset(x.strip().lower() for x in (raw or "").split(",") if x.strip())
+
+
+PLATFORMS_UNAVAILABLE: frozenset[str] = parse_platform_list(
+    os.getenv("PLATFORMS_UNAVAILABLE", PLATFORMS_UNAVAILABLE_DEFAULT))
 
 # Progressive-first format strings: one file, no ffmpeg merge when possible
 # → faster + less RAM/CPU on small VPS.

@@ -25,7 +25,8 @@ def test_threads_is_not_listed():
 
 
 def test_default_unavailable_list():
-    assert config.PLATFORMS_UNAVAILABLE >= {"tiktok", "reddit", "snapchat", "rumble"}
+    assert config.PLATFORMS_UNAVAILABLE >= {"tiktok", "reddit", "rumble"}
+    assert "snapchat" not in config.PLATFORMS_UNAVAILABLE  # fixed by site_fixes
 
 
 async def test_platforms_separates_unavailable_sites(monkeypatch):

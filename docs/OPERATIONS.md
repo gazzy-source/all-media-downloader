@@ -36,9 +36,10 @@ Checked from the VPS and, as a control, from a home connection with the same yt-
 - **Work:** YouTube, Instagram, X/Twitter, Facebook, Pinterest, SoundCloud, Dailymotion, Twitch clips, Bilibili, Streamable, Imgur.
 - **Vimeo:** the web client demands a login for anonymous requests, from home too. `bot/services/downloader.py::_extractor_url` sends plain video links to `player.vimeo.com/video/<id>` (keeping an unlisted hash), which still serves public videos.
 - **Tumblr:** two causes. yt-dlp fetches `<blog>.tumblr.com/post/<id>`, which now returns 403 for everyone, so `bot/utils/site_fixes.py` fetches `www.tumblr.com/<blog>/<id>` instead. Tumblr also blocks the VM's own IP (403 directly, 200 through WARP), so `tumblr.com` belongs in `PROXY_HOSTS`.
-- **Reddit:** "Account authentication is required" from home and from the VPS, on every route. It needs a logged-in Reddit cookie in the cookie file (yt-dlp issues #17856 and #18144).
-- **TikTok:** "Unexpected response from webpage request" for every video, from home too, on every impersonation target and on the pre-release. It's broken in yt-dlp and can only be fixed upstream. The weekly yt-dlp update picks up the fix.
-- **Threads:** yt-dlp has no extractor.
+- **Snapchat:** Spotlight pages moved to Next.js's app router, so yt-dlp finds no `__NEXT_DATA__`. `site_fixes.install_snapchat_fix` falls back to the page's schema.org `VideoObject`, whose `contentUrl` is the public mp4. No login needed: 3/3 live posts, download 2.6 s from the VPS.
+- **Reddit:** "Account authentication is required" from home and from the VPS, on every route. The post JSON and the official embed widget (`embed.reddit.com`) answer 403. oEmbed works but carries no media. The remaining legitimate routes are a logged-in cookie or Reddit's official Data API with a registered app (whose terms restrict commercial use). Getting past Reddit's JavaScript bot challenge by spoofing a browser is not one of them.
+- **TikTok:** every page answers with India's 2020 ban notice. The VM, its WARP exit (Mumbai) and the owner's home connection are all in India. A route that exits outside India would work around a government block, which is an owner decision, not a fix.
+- **Threads:** yt-dlp has no extractor. Post pages are a JavaScript shell with no media for anonymous visitors, and Meta's oEmbed returns an embed snippet only.
 
 Each fix in `site_fixes.py` has a canary test that fails once yt-dlp changes the code it works around, so the fix can be dropped.
 

@@ -51,5 +51,53 @@ def install_tumblr_fix(tumblr=None) -> bool:
     return True
 
 
+def install_snapchat_fix(snapchat=None) -> bool:
+    """
+    Snapchat Spotlight from the page's schema.org VideoObject. True when active.
+
+    Snapchat moved Spotlight to Next.js's app router: there is no __NEXT_DATA__
+    any more, so yt-dlp fails with "Unable to extract next.js data" from every
+    connection. The page still has a VideoObject whose contentUrl is the public
+    mp4 on Snapchat's CDN (measured 2026-11-30, home and VPS, no login).
+    """
+    if snapchat is None:
+        try:
+            from yt_dlp.extractor import snapchat
+        except Exception:  # noqa: BLE001 - yt-dlp layout changed
+            logger.warning("site fix snapchat: yt-dlp has no snapchat extractor; off")
+            return False
+    ie = getattr(snapchat, "SnapchatSpotlightIE", None)
+    orig = getattr(ie, "_real_extract", None) if ie is not None else None
+    if orig is None:
+        logger.warning("site fix snapchat: SnapchatSpotlightIE layout changed; off")
+        return False
+    if getattr(orig, "_site_fix", False):
+        return True
+    from yt_dlp.utils import ExtractorError
+
+    def _real_extract(self, url):
+        try:
+            return orig(self, url)
+        except ExtractorError as e:
+            if "next.js" not in str(e).lower():
+                raise
+        video_id = self._match_id(url)
+        webpage = self._download_webpage(url, video_id)
+        info = self._search_json_ld(webpage, video_id, expected_type="VideoObject",
+                                    default={}) or {}
+        if not info.get("url"):
+            raise ExtractorError("This Snapchat page has no video", expected=True)
+        info.update(id=video_id, ext=info.get("ext") or "mp4")
+        info["title"] = (info.get("title")
+                         or self._og_search_title(webpage, default=None)
+                         or (info.get("description") or "")[:100] or video_id)
+        return info
+
+    _real_extract._site_fix = True
+    _real_extract._orig = orig  # what the canary test inspects
+    ie._real_extract = _real_extract
+    return True
+
+
 def install_all() -> dict[str, bool]:
-    return {"tumblr": install_tumblr_fix()}
+    return {"tumblr": install_tumblr_fix(), "snapchat": install_snapchat_fix()}

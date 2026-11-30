@@ -423,12 +423,13 @@ SUPPORTED_PLATFORMS = [
 
 # Listed in /platforms but not working from this server right now (comma list,
 # names as above). Checked 2026-11-30 from the VPS and, as a control, from a
-# home connection with the same yt-dlp: TikTok and Snapchat are broken in
-# yt-dlp itself, Reddit needs a logged-in Reddit cookie, and Rumble blocks
-# datacenter and WARP IPs. Clear an entry once it works again.
+# home connection with the same yt-dlp: TikTok answers India's 2020 ban
+# notice (the VM, WARP and the owner are all in India), Reddit has no
+# anonymous route left, and Rumble blocks datacenter and WARP IPs. Clear an
+# entry once it works again.
 PLATFORMS_UNAVAILABLE: frozenset[str] = frozenset(
     x.strip().lower() for x in os.getenv(
-        "PLATFORMS_UNAVAILABLE", "TikTok,Reddit,Snapchat,Rumble").split(",") if x.strip())
+        "PLATFORMS_UNAVAILABLE", "TikTok,Reddit,Rumble").split(",") if x.strip())
 
 # Progressive-first format strings: one file, no ffmpeg merge when possible
 # → faster + less RAM/CPU on small VPS.

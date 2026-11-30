@@ -25,8 +25,16 @@ def test_threads_is_not_listed():
 
 
 def test_default_unavailable_list():
-    assert config.PLATFORMS_UNAVAILABLE >= {"tiktok", "reddit", "rumble", "vimeo"}
-    assert "snapchat" not in config.PLATFORMS_UNAVAILABLE  # fixed by site_fixes
+    # The DEFAULT, not the running value: the server's .env overrides it (e.g.
+    # drops TikTok once region proxies are in), and the suite runs there too.
+    default = config.parse_platform_list(config.PLATFORMS_UNAVAILABLE_DEFAULT)
+    assert default >= {"tiktok", "reddit", "rumble", "vimeo"}
+    assert "snapchat" not in default  # fixed by site_fixes
+
+
+def test_unavailable_list_is_parsed_from_the_env_value():
+    assert config.parse_platform_list(" Reddit, ,RUMBLE ") == {"reddit", "rumble"}
+    assert config.parse_platform_list("") == frozenset()
 
 
 async def test_platforms_separates_unavailable_sites(monkeypatch):

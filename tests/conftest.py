@@ -42,6 +42,13 @@ os.environ["AUTO_DOWNLOAD_GROUPS"] = "1"
 # Keep cookies out of the test run. Unsetting is not enough: config falls back
 # to <app>/cookies.txt, which on the server is the operator's real login.
 os.environ["COOKIES_FILE"] = str(_SANDBOX / "no-cookies.txt")
+# The suite runs on the server too (deploy and the weekly yt-dlp update), whose
+# .env tunes these. Tests assert on the defaults, so pin them; the region proxy
+# file must never be the real one (it holds credentials).
+os.environ["PLATFORMS_UNAVAILABLE"] = "TikTok,Reddit,Rumble,Vimeo"
+os.environ["REGION_PROXIES_FILE"] = str(_SANDBOX / "no-region-proxies.txt")
+os.environ["REGION_PROXY_HOSTS"] = "tiktok.com"
+os.environ["PROXY_IP_FAMILY"] = "auto"
 
 
 # ---------------------------------------------------------------------------

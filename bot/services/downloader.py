@@ -997,8 +997,11 @@ def _should_proxy(host: str) -> bool:
     """
     if not PROXY_HOSTS:
         return True
-    h = (host or "").lower()
-    return any(p in h for p in PROXY_HOSTS)
+    # The real hostname, suffix-matched: a netloc can carry userinfo
+    # ("youtube.com@attacker.example"), and a substring match also caught
+    # "notyoutube.com.example".
+    h = (urlparse("//" + (host or "")).hostname or "").lower()
+    return any(h == p or h.endswith("." + p) for p in (d.lstrip(".") for d in PROXY_HOSTS))
 
 
 def _video_format_for_host(host: str, quality: str) -> str:

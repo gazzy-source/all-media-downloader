@@ -23,7 +23,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from bot.config import DATA_DIR
 
@@ -77,7 +77,12 @@ def enabled() -> bool:
 
 
 def _routed(host: str) -> bool:
-    h = (host or "").lower().split(":")[0]
+    """
+    Whether `host` (a hostname or a URL's netloc) is routed. Decided on the real
+    hostname: a netloc can carry userinfo, and "x.tiktok.com:1@attacker.example"
+    must not send the request to attacker.example through the metered proxy.
+    """
+    h = (urlsplit("//" + (host or "")).hostname or "").lower()
     return any(h == d or h.endswith("." + d) for d in _HOSTS)
 
 

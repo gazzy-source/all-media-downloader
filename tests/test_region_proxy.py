@@ -209,3 +209,27 @@ def test_post_block_walks_the_pool_but_proxy_failures_stop_at_the_cap(tmp_path, 
     assert len(run("ERROR: [TikTok] 1: Your IP address is blocked from accessing this post")) == 6
     assert len(run("ERROR: [TikTok] 1: Unable to connect to proxy")) == dl.REGION_PROXY_ATTEMPTS == 4
     rp._reset_for_tests(tmp_path / "none.txt", hosts=())
+
+
+@pytest.mark.parametrize("netloc,routed", [
+    ("x.tiktok.com:1@attacker.example", False),   # userinfo must not decide the route
+    ("www.tiktok.com@attacker.example", False),
+    ("attacker.example@www.tiktok.com", True),    # the real host is tiktok
+    ("user:pw@www.tiktok.com:443", True),
+    ("WWW.TIKTOK.COM", True),
+    ("[::1]:80", False),
+])
+def test_routing_uses_the_real_hostname(plist, netloc, routed):
+    assert (rp.for_host(netloc) is not None) is routed
+
+
+@pytest.mark.parametrize("netloc,proxied", [
+    ("www.youtube.com", True), ("youtu.be", True), ("music.youtube.com", True),
+    ("youtube.com@attacker.example", False), ("notyoutube.com.example", False),
+    ("attacker.example@www.youtube.com", True), ("www.instagram.com", False),
+])
+def test_warp_routing_uses_the_real_hostname(monkeypatch, netloc, proxied):
+    import bot.services.downloader as dl
+
+    monkeypatch.setattr(dl, "PROXY_HOSTS", ("youtube.com", "youtu.be", "music.youtube.com"))
+    assert dl._should_proxy(netloc) is proxied

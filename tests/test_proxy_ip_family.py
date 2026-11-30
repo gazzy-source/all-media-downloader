@@ -108,8 +108,13 @@ def _fake_socks(outcome):
                 raise err
 
         def connect_ex(self, address):
+            # Like yt-dlp: the proxy connect's errno comes back as a number, a
+            # failure after the handshake is raised.
             self.sent.append(address)
-            return 0 if outcome(address) is None else 111
+            err = outcome(address)
+            if isinstance(err, ysocks.ProxyError):
+                raise err
+            return 0 if err is None else 111
 
     mod = type("socks", (), {"sockssocket": FakeSocket})
     assert g.install_socks_guard(mod) is True
@@ -153,11 +158,39 @@ def test_ipv6_comes_back_after_the_bench(fresh_v6, guarded, monkeypatch):
     assert g.check_destination(("www.youtube.com", 443)) == (V6, 443)
 
 
-def test_connect_ex_failure_on_ipv6_also_falls_back(fresh_v6, guarded):
-    Sock = _fake_socks(_v6_fails)
+def test_connect_ex_failure_after_the_handshake_also_falls_back(fresh_v6, guarded):
+    Sock = _fake_socks(lambda a: ysocks.Socks5Error(3) if ":" in a[0] else None)
     s = Sock()
-    assert s.connect_ex(("www.youtube.com", 443)) != 0
+    with pytest.raises(ysocks.Socks5Error):
+        s.connect_ex(("www.youtube.com", 443))
     assert s.connect_ex(("www.youtube.com", 443)) == 0 and s.sent[-1] == (V4, 443)
+
+
+@pytest.mark.parametrize("code", [1, 3, 4, 8])  # general, net/host unreachable, no AAAA type
+def test_the_proxy_reporting_ipv6_unreachable_benches_it(fresh_v6, guarded, code):
+    Sock = _fake_socks(lambda a: ysocks.Socks5Error(code) if ":" in a[0] else None)
+    with pytest.raises(ysocks.Socks5Error):
+        Sock().connect(("www.youtube.com", 443))
+    assert g.check_destination(("www.youtube.com", 443)) == (V4, 443)
+
+
+@pytest.mark.parametrize("err", [
+    ConnectionRefusedError(111, "Connection refused"),  # nothing on 127.0.0.1:40000
+    TimeoutError("timed out"),                          # the proxy itself is hung
+    ysocks.Socks5Error(5),                              # this destination refused
+    ysocks.Socks5Error(0xFF),                           # auth rejected: about the proxy
+])
+def test_failures_reaching_the_proxy_itself_do_not_bench_ipv6(fresh_v6, guarded, err):
+    Sock = _fake_socks(lambda a: err)
+    with pytest.raises(type(err)):
+        Sock().connect(("www.youtube.com", 443))
+    assert g.check_destination(("www.youtube.com", 443)) == (V6, 443)
+
+
+def test_a_proxy_connect_failure_via_connect_ex_does_not_bench_ipv6(fresh_v6, guarded):
+    Sock = _fake_socks(lambda a: ConnectionRefusedError())
+    assert Sock().connect_ex(("www.youtube.com", 443)) != 0
+    assert g.check_destination(("www.youtube.com", 443)) == (V6, 443)
 
 
 def test_an_ipv4_failure_does_not_bench_ipv6(fresh_v6, guarded):

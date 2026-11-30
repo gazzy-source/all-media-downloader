@@ -157,6 +157,22 @@ def _bench_v6(reason: object) -> None:
                        type(reason).__name__, V6_BENCH_SECONDS)
 
 
+# SOCKS5 replies that mean "I can't reach that address": general failure,
+# network unreachable, host unreachable, address type not supported. Not 5
+# (that destination refused), 2 (ruleset) or the auth codes: about the proxy
+# or the one host, not about IPv6.
+_V6_UNREACHABLE_CODES = frozenset({0x01, 0x03, 0x04, 0x08})
+
+
+def _ipv6_unreachable(e: OSError) -> bool:
+    """A SOCKS5 reply, after the handshake, that the destination is out of reach."""
+    try:
+        from yt_dlp.socks import Socks5Error
+    except Exception:  # noqa: BLE001 - layout changed: never bench on a guess
+        return False
+    return isinstance(e, Socks5Error) and e.errno in _V6_UNREACHABLE_CODES
+
+
 def _reset_v6_for_tests() -> None:
     global _v6_bad_until
     with _v6_lock:
@@ -234,23 +250,22 @@ def install_socks_guard(socks=None) -> bool:
         if getattr(orig, "_dest_guard", False):
             continue
 
-        def guarded(self, address, _orig=orig, _name=name):
+        def guarded(self, address, _orig=orig):
             proxy = getattr(self, "_proxy", None)
             # SOCKS4/4a has no IPv6 address type.
             socks4 = proxy is not None and getattr(proxy, "type", None) in (0, 1)
             dest = check_destination(address, prefer_v4=socks4)
             v6 = isinstance(dest, tuple) and bool(dest) and ":" in str(dest[0])
             try:
-                result = _orig(self, dest)
-            except DeadlineExceeded:
-                raise  # our own limit, not the network
-            except OSError as e:  # yt-dlp's ProxyError/Socks5Error are OSErrors
-                if v6:
+                return _orig(self, dest)
+            except OSError as e:
+                # Only the proxy's own reply after a good handshake says the
+                # IPv6 destination is out of reach. A refused or hung proxy
+                # (127.0.0.1:40000 down), our own deadline, or a connect_ex
+                # errno (the proxy connect, before any handshake) does not.
+                if v6 and _ipv6_unreachable(e):
                     _bench_v6(e)
                 raise
-            if v6 and _name == "connect_ex" and result not in (0, None):
-                _bench_v6(OSError(result))
-            return result
 
         guarded._dest_guard = True
         guarded.__name__ = name

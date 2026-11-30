@@ -10,6 +10,11 @@ This is a concise runbook for the current v1 deployment. Production topology and
 - Persistent application state is under `data/`; active downloads use `temp/`. SQLite history is in WAL mode. Preserve these directories across code updates and rollbacks.
 - systemd/cgroups constrain the bot: 480 MiB `MemoryHigh`, 600 MiB `MemoryMax`, 1.8 CPU quota, 128 tasks and a 60-second stop timeout in the verified snapshot.
 
+- Dependencies and priority: `deploy/systemd/all-media-downloader.service.d/10-deps-priority.conf`. The bot wants and starts after Docker and WARP, starts the `bgutil-provider` container if it was stopped, and has `CPUWeight=200`, `IOWeight=200` and `MemoryLow=160M` over the default-weight units.
+- Other tenants: the all-in-one-translator bot (Docker, its own bridge network) shares nothing with this bot except CPU, memory and dockerd. It does not use WARP, the PO-token provider or the health endpoint (verified 2026-11-30). Don't make the bot depend on it, or the reverse.
+- Docker for the bot itself was rejected (2026-11-30). The egress firewall matches the bot's uid, WARP and the PO-token provider are host-local, and the VM has 952 MB of RAM. A container would add overhead and weaken the firewall without speeding anything up. The bottleneck is the hypervisor's CPU steal (about 80% measured during a busy spell), not packaging.
+- Health: green (200) only when the bot is up, polling, its dependencies answer, YouTube warm-ups pass, and it runs the commit checked out on disk. After a `git pull` without a restart, the endpoint reports `restart_pending` (503) until the bot is restarted.
+
 Useful service names: `all-media-downloader.service`, `bot-health.service`, `warp-svc`. Kuma and bgutil are Docker containers. Inspect actual unit/container names and configuration before operating; never infer them from an old shell session.
 
 ## Deploy/update

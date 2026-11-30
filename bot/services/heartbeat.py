@@ -5,7 +5,9 @@ polling, a failing YouTube pipeline or a full disk all reported "ok".
 
 The bot writes data/heartbeat.json every 30s from its own event loop: a stale
 file means the loop (or the whole bot) is stuck. It also says whether polling
-runs and how the last YouTube warm-up went.
+runs, how the last YouTube warm-up went, and which commit this process is
+running (read once at start), so the health check can tell a `git pull` that
+was never followed by a restart.
 """
 
 from __future__ import annotations
@@ -16,11 +18,14 @@ import os
 import time
 from typing import Any
 
-from bot.config import DATA_DIR
+from bot.config import BASE_DIR, DATA_DIR
+from bot.utils.version import repo_commit
 
 logger = logging.getLogger(__name__)
 
 PATH = DATA_DIR / "heartbeat.json"
+# The code this process loaded: what is on disk can move on with a git pull.
+RUNNING_COMMIT: str | None = repo_commit(BASE_DIR)
 
 state: dict[str, Any] = {
     "warmup_ok_at": None,     # last time the YouTube pipeline extracted fine
@@ -42,6 +47,7 @@ def write(polling: bool, running: int, waiting: int, busy: int | None = None) ->
         "ts": time.time(),
         "pid": os.getpid(),
         "polling": polling,
+        "commit": RUNNING_COMMIT,
         "queue_running": running,
         "queue_waiting": waiting,
         # Anything a restart would cut (downloads, uploads, inline jobs, links

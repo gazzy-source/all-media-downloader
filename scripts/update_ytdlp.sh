@@ -30,8 +30,16 @@ fi
 
 # The full suite needs requirements-dev.txt; a minimal install gets an import
 # smoke test instead of a false "tests failed" rollback every week.
+#
+# Canary tests (-m canary) fail when yt-dlp changes the code a site fix in
+# bot/utils/site_fixes.py works around - usually because yt-dlp fixed the site
+# itself. That is news for the operator (drop the fix), never a reason to roll
+# back: rejecting exactly the release that fixes a site would freeze yt-dlp.
+# They run separately below and only log a warning.
+canaries=""
 if as_owner "$PY" -c "import pytest, pytest_asyncio" 2>/dev/null; then
-    check="'$PY' -m pytest -q -p no:cacheprovider tests/"
+    check="'$PY' -m pytest -q -p no:cacheprovider -m 'not canary' tests/"
+    canaries="'$PY' -m pytest -q -p no:cacheprovider -m canary tests/"
 else
     logger -t ytdlp-update "pytest not installed - running an import smoke test only"
     check="'$PY' -c 'import yt_dlp, bot.main, bot.services.downloader'"
@@ -59,6 +67,11 @@ EOF
 }
 
 if as_owner bash -c "cd '$APP' && $check >/tmp/ytdlp-update-tests.log 2>&1"; then
+    if [ -n "$canaries" ] && \
+        ! as_owner bash -c "cd '$APP' && $canaries >/tmp/ytdlp-update-canaries.log 2>&1"; then
+        logger -p user.warning -t ytdlp-update \
+            "yt-dlp $after changed code a site fix works around: review bot/utils/site_fixes.py (see /tmp/ytdlp-update-canaries.log); update kept"
+    fi
     wait_idle
     systemctl restart "$SVC"
     logger -t ytdlp-update "yt-dlp updated $before -> $after; tests passed; $SVC restarted"

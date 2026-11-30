@@ -70,6 +70,7 @@ def test_missing_extractor_turns_the_fix_off():
     assert site_fixes.install_snapchat_fix(type("m", (), {})) is False
 
 
+@pytest.mark.canary
 def test_yt_dlp_still_reads_next_data():
     """Canary: once yt-dlp stops relying on __NEXT_DATA__, drop this fix."""
     import inspect

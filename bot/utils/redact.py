@@ -8,6 +8,7 @@ share-tracking ids).
 from __future__ import annotations
 
 import hashlib
+import re
 from urllib.parse import urlsplit
 
 
@@ -28,3 +29,14 @@ def url(u: str | None, limit: int = 100) -> str:
     # when a sanitized URL is included in a log record.
     netloc = p.netloc.rsplit("@", 1)[-1]
     return f"{p.scheme}://{netloc}{p.path}"[:limit]
+
+
+# "scheme://user:pass@host": the userinfo of any URL inside free text, such as
+# a proxy URL quoted in an exception. Only a "//" authority counts, so a path's
+# "@" (tiktok.com/@user) is left alone.
+_USERINFO = re.compile(r"(//)[^/@\s]+@")
+
+
+def secrets(text: str | None) -> str:
+    """`text` with the credentials of every URL in it replaced by ***."""
+    return _USERINFO.sub(r"\1***@", text or "")

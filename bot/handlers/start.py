@@ -13,6 +13,7 @@ from bot import __bot_bio__, __bot_name__
 from bot.config import (
     ADMIN_IDS,
     RATE_LIMIT_PER_HOUR,
+    PLATFORMS_UNAVAILABLE,
     SUPPORTED_PLATFORMS,
 )
 from bot.keyboards.menus import main_reply_keyboard, settings_keyboard
@@ -55,7 +56,7 @@ Changed your mind? Tap <b>✖ Cancel</b> on any download.
 <b>⚡ Make it yours</b>
 • /settings — save a default (e.g. 🎵 M4A) and skip the menu
 {_premium_line()}
-YouTube · Instagram · TikTok · X · Facebook · Pinterest &amp; 1000+ sites.
+YouTube · Instagram · X · Facebook · Pinterest &amp; 1000+ sites.
 Just paste a link 👇
 """.strip()
 
@@ -152,8 +153,13 @@ async def cmd_platforms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     lines = [f"🌐 <b>Supported platforms</b> — {__bot_name__}\n"]
     lines.append("Powered by <b>yt-dlp</b> (1000+ extractors). Highlights:\n")
+    down = [n for n, _ in SUPPORTED_PLATFORMS if n.lower() in PLATFORMS_UNAVAILABLE]
     for name, domains in SUPPORTED_PLATFORMS:
-        lines.append(f"• <b>{name}</b> — <code>{domains}</code>")
+        if name not in down:
+            lines.append(f"• <b>{name}</b> — <code>{domains}</code>")
+    if down:
+        lines.append("\n⏸ <b>Temporarily unavailable</b> (the site changed or blocks bots): "
+                     + ", ".join(down))
     lines.append(
         "\n💡 <i>Most public video/audio/image pages work. "
         "Paste any link and the bot will detect what's available.</i>"
@@ -380,8 +386,8 @@ async def text_menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     mapping = {
         "📥 New Download": (
             "📥 <b>Send a media link</b>\n\n"
-            "Paste a URL from YouTube, Instagram, TikTok, X, Facebook, "
-            "Pinterest, Reddit, or any supported site."
+            "Paste a URL from YouTube, Instagram, X, Facebook, "
+            "Pinterest, or any supported site (see /platforms)."
         ),
         "❓ Help": None,
         "🌐 Platforms": None,

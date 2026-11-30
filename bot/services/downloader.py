@@ -3198,6 +3198,16 @@ class DownloadManager:
                 "YouTube is refusing the bot right now (its anti-bot check).\n\n"
                 "Nothing is wrong with your link — please try again later."
             )
+        # Reddit now answers anonymous post requests with a login demand from
+        # home connections too (yt-dlp #17856). "Account authentication is
+        # required" read as if the USER had to sign in somewhere.
+        if "[reddit]" in raw_low and "authentication is required" in low:
+            _operator_hint("Reddit requires a logged-in session: add a Reddit "
+                           "account's cookies to the cookie file.")
+            return (
+                "Reddit isn't letting bots download right now (it asks for a "
+                "signed-in account).\n\nNothing is wrong with your link."
+            )
         # Instagram's own wording leaked to users verbatim, truncated mid
         # sentence and telling them to pass --cookies-from-browser — a yt-dlp
         # CLI flag that means nothing in a Telegram chat. Verified against

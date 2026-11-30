@@ -247,7 +247,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
         await update.effective_message.reply_text(
             "🔗 Please send a valid media URL.\n\n"
-            "Example: a YouTube, Instagram, TikTok, X, Facebook, or Pinterest link.",
+            "Example: a YouTube, Instagram, X, Facebook, or Pinterest link.",
             reply_markup=main_reply_keyboard(),
         )
         return

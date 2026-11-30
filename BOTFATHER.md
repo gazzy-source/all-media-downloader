@@ -35,7 +35,7 @@ Download videos, audio, and images from any platform instantly. Built by Gazzy L
 ```
 Download videos, audio, and images from any platform instantly.
 
-Supports YouTube, Instagram, TikTok, X, Facebook, Pinterest & 1000+ sites.
+Supports YouTube, Instagram, X, Facebook, Pinterest, SoundCloud & 1000+ sites.
 Choose 480p · 720p · 1080p · Max · Audio · Subtitles · Images.
 
 Guided wizard · resilient uploads · self-hosted.

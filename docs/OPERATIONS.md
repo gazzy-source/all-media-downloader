@@ -34,6 +34,20 @@ Use the repository's normal reviewed Git update process and deploy an exact know
 
 Do not restart Docker, WARP, Kuma, networking, or unrelated VM services to deploy a bot-only change. If a side service is the actual fault, inspect its dependents and current state before acting.
 
+## Site status and fixes (checked 2026-11-30)
+
+Checked from the VPS and, as a control, from a home connection with the same yt-dlp (2026.11.23; the 2026.11.24 pre-release behaves the same):
+
+- **Work:** YouTube, Instagram, X/Twitter, Facebook, Pinterest, SoundCloud, Dailymotion, Twitch clips, Bilibili, Streamable, Imgur.
+- **Vimeo:** the web client demands a login for anonymous requests, from home too. The embedded player (`player.vimeo.com/video/<id>`) still lists formats, but an actual download fails with "This format is DRM protected", from home too, with plain yt-dlp. Routing links there would only move the failure from reading the link to downloading it, so it's listed as unavailable, and users are told the video is DRM-protected. The bot does not circumvent DRM.
+- **Tumblr:** two causes. yt-dlp fetches `<blog>.tumblr.com/post/<id>`, which now returns 403 for everyone, so `bot/utils/site_fixes.py` fetches `www.tumblr.com/<blog>/<id>` instead. Tumblr also blocks the VM's own IP (403 directly, 200 through WARP), so `tumblr.com` belongs in `PROXY_HOSTS`.
+- **Snapchat:** Spotlight pages moved to Next.js's app router, so yt-dlp finds no `__NEXT_DATA__`. `site_fixes.install_snapchat_fix` falls back to the page's schema.org `VideoObject`, whose `contentUrl` is the public mp4. No login needed: 3/3 live posts, download 2.6 s from the VPS.
+- **Reddit:** "Account authentication is required" from home and from the VPS, on every route. The post JSON and the official embed widget (`embed.reddit.com`) answer 403. oEmbed works but carries no media. The remaining legitimate routes are a logged-in cookie or Reddit's official Data API with a registered app (whose terms restrict commercial use). Getting past Reddit's JavaScript bot challenge by spoofing a browser is not one of them.
+- **TikTok:** every page from India answers with India's 2020 ban notice (the VM, its WARP exit in Mumbai and the owner's home). On the owner's decision (2026-11-30), pages of `REGION_PROXY_HOSTS` (default `tiktok.com`) go through the proxies in `REGION_PROXIES_FILE` (default `data/region_proxies.txt`; Webshare `host:port:user:pass` lines or URLs; mode 600, owner `mediabot`, never in git). The media itself downloads **directly**, because TikTok's CDN serves India (measured 206 `video/mp4`), so a proxy only carries the page request, about 0.2 MB. That matters because Webshare's free plan is 10 shared datacenter proxies and 1 GB/month, and the proxies stop when it is used up. Proxies rotate. One that fails for a proxy reason is benched for 10 minutes. A post that TikTok blocks in one country ("Your IP address is blocked from accessing this post") is retried through other proxies (up to 4) without benching any. Verified on the VPS: reading a link takes 4–9 s, a direct video download 3 s. Watch usage on the Webshare dashboard. Once these proxies are in place, set `PLATFORMS_UNAVAILABLE=Reddit,Rumble` so `/platforms` lists TikTok as available.
+- **Threads:** yt-dlp has no extractor. Post pages are a JavaScript shell with no media for anonymous visitors, and Meta's oEmbed returns an embed snippet only.
+
+Each fix in `site_fixes.py` has a canary test that fails once yt-dlp changes the code it works around, so the fix can be dropped.
+
 ## Egress firewall (required)
 
 The bot's private-address guard (`bot/utils/deadline.py`) checks Python socket connects only, including yt-dlp's fragment workers. libcurl (impersonated requests for every non-YouTube host), ffmpeg and DNS rebinding go around it, so the host firewall is the control that actually keeps a crafted link away from loopback, the Docker bridge, the cloud metadata address and the tailnet. **Do not run the bot without it.** Docker Compose deployments get no equivalent.

@@ -366,8 +366,8 @@ BOT_NAME_OVERRIDE: str | None = os.getenv("BOT_NAME", "").strip() or None
 # BOT_DESCRIPTION=- (or the short one)
 # in .env to leave what BotFather has untouched.
 _DEFAULT_DESCRIPTION = (
-    "🎵 Songs, 🎬 videos and 🖼 images from YouTube, Instagram, TikTok, X, "
-    "Facebook, Pinterest and 1000+ sites — fast, in good quality.\n\n"
+    "🎵 Songs, 🎬 videos and 🖼 images from YouTube, Instagram, X, "
+    "Facebook, Pinterest, SoundCloud and 1000+ sites — fast, in good quality.\n\n"
     "• Paste a link here and pick Video or Audio\n"
     "• In any chat type {me} and a song name — it arrives "
     "right there (add “video” for videos)\n"
@@ -375,7 +375,7 @@ _DEFAULT_DESCRIPTION = (
     "Live progress, ✖ Cancel any time. Built by Gazzy Labs."
 )
 _DEFAULT_SHORT_DESCRIPTION = (
-    "Songs & videos from YouTube, Instagram, TikTok & 1000+ sites — "
+    "Songs & videos from YouTube, Instagram, X & 1000+ sites — "
     "paste a link or search in any chat."
 )
 
@@ -413,7 +413,6 @@ SUPPORTED_PLATFORMS = [
     ("Dailymotion", "dailymotion.com"),
     ("Bilibili", "bilibili.com"),
     ("LinkedIn", "linkedin.com"),
-    ("Threads", "threads.net"),
     ("Snapchat", "snapchat.com"),
     ("Tumblr", "tumblr.com"),
     ("Bandcamp", "bandcamp.com"),
@@ -421,6 +420,17 @@ SUPPORTED_PLATFORMS = [
     ("OK.ru", "ok.ru"),
     ("VK", "vk.com, vk.video"),
 ]
+
+# Listed in /platforms but not working from this server right now (comma list,
+# names as above). Checked 2026-11-30 from the VPS and, as a control, from a
+# home connection with the same yt-dlp: TikTok answers India's 2020 ban
+# notice (the VM, WARP and the owner are all in India), Reddit has no
+# anonymous route left, Rumble blocks datacenter and WARP IPs, and Vimeo's
+# anonymous streams are DRM-protected at download time. Clear an entry once
+# it works again (TikTok: once region proxies are configured).
+PLATFORMS_UNAVAILABLE: frozenset[str] = frozenset(
+    x.strip().lower() for x in os.getenv(
+        "PLATFORMS_UNAVAILABLE", "TikTok,Reddit,Rumble,Vimeo").split(",") if x.strip())
 
 # Progressive-first format strings: one file, no ffmpeg merge when possible
 # → faster + less RAM/CPU on small VPS.

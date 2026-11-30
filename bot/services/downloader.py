@@ -66,6 +66,11 @@ from bot.utils.helpers import (
 
 logger = logging.getLogger(__name__)
 
+# Region proxies tried per geo-blocked extraction (see bot/services/region_proxy.py).
+# Four: 7 of the 10 free proxies exit in the US, and a post blocked there may
+# open from the UK, Spain or Germany.
+REGION_PROXY_ATTEMPTS = 4
+
 ProgressCallback = Callable[[float, str], Any]
 
 
@@ -259,6 +264,14 @@ def _finish_cover(state: dict, work_dir: Path) -> Path | None:
 from bot.utils.deadline import install_network_guards  # noqa: E402
 
 install_network_guards()
+
+from bot.utils.site_fixes import install_all as _install_site_fixes  # noqa: E402
+
+try:
+    logger.info("site fixes: %s", " ".join(
+        f"{k}={'on' if v else 'off'}" for k, v in _install_site_fixes().items()))
+except Exception:  # noqa: BLE001 - a fix must never block startup
+    logger.exception("installing the site fixes failed")
 
 
 def _local_services() -> frozenset:
@@ -958,6 +971,15 @@ def _base_opts(
     if PROXY and _should_proxy(host):
         opts["proxy"] = PROXY
 
+    # Geo-blocked hosts (TikTok in India): pages through a proxy outside the
+    # country. _download_from_analysis fetches the media itself directly.
+    from bot.services import region_proxy
+
+    region = region_proxy.for_host(host)
+    if region:
+        opts["proxy"] = region
+        opts["_region_proxy"] = True
+
     ff = _resolved_ffmpeg_dir()
     if ff:
         opts["ffmpeg_location"] = ff
@@ -975,8 +997,11 @@ def _should_proxy(host: str) -> bool:
     """
     if not PROXY_HOSTS:
         return True
-    h = (host or "").lower()
-    return any(p in h for p in PROXY_HOSTS)
+    # The real hostname, suffix-matched: a netloc can carry userinfo
+    # ("youtube.com@attacker.example"), and a substring match also caught
+    # "notyoutube.com.example".
+    h = (urlparse("//" + (host or "")).hostname or "").lower()
+    return any(h == p or h.endswith("." + p) for p in (d.lstrip(".") for d in PROXY_HOSTS))
 
 
 def _video_format_for_host(host: str, quality: str) -> str:
@@ -1585,6 +1610,46 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
                         or "failed to perform" in err
                     )
                 )
+                if base.get("_region_proxy"):
+                    # Shared datacenter proxies get blocked one by one, and a
+                    # TikTok post can be blocked in one proxy's country but not
+                    # another's ("Your IP address is blocked from accessing
+                    # this post", measured): try other proxies. Only a failure
+                    # that is about the proxy benches it; a per-post block
+                    # says nothing about the proxy's health.
+                    from bot.services import region_proxy
+
+                    def _about_proxy(msg: str) -> bool:
+                        return "blocked from accessing this post" not in msg.lower()
+
+                    tried = {base.get("proxy")}
+                    # Proxy failures stop at REGION_PROXY_ATTEMPTS; a per-post
+                    # block fails fast (~2 s) and may open in another country,
+                    # so it walks the whole pool (7 of 10 free proxies are US).
+                    proxy_failures = 0
+                    if _about_proxy(err):
+                        region_proxy.mark_bad(base.get("proxy"))
+                        proxy_failures = 1
+                    for _ in range(len(region_proxy.proxies()) - 1):
+                        if proxy_failures >= REGION_PROXY_ATTEMPTS:
+                            break
+                        nxt = region_proxy.for_host(host, exclude=tried)
+                        if not nxt:
+                            break
+                        tried.add(nxt)
+                        opts = dict(base)
+                        opts["proxy"] = nxt
+                        try:
+                            info = _run(opts)
+                        except yt_dlp.utils.DownloadError as e2:
+                            if _about_proxy(str(e2)):
+                                region_proxy.mark_bad(nxt)
+                                proxy_failures += 1
+                            e = e2
+                            continue
+                        _meta_cache_put(url, info)
+                        return info
+                    raise e
                 if wall or transport:
                     opts = dict(base)
                     opts.pop("cookiefile", None)
@@ -2610,6 +2675,13 @@ class DownloadManager:
             strategies = [{}, {"drop_impersonate": True}]
             orig_indices = [0, 1]
 
+        if opts.get("_region_proxy") and _meta_cache_get(url, max_age=DOWNLOAD_REUSE_TTL) is None:
+            # Extract through the region proxy first, so the media can come
+            # straight from the CDN below instead of through the proxy.
+            try:
+                _extract_info_sync(url, job_id=job_id)
+            except Exception as e:  # noqa: BLE001 - the ladder below retries
+                logger.warning("region-proxy extraction failed: %s", str(e).splitlines()[-1][:120])
         reused = self._download_from_analysis(opts, url, title_hint, primary,
                                               job_id=job_id)
         if reused is not None:
@@ -2912,6 +2984,10 @@ class DownloadManager:
         started = time.monotonic()
         reuse_opts = dict(opts)
         reuse_opts["format"] = primary
+        if reuse_opts.pop("_region_proxy", None):
+            # The page needed a proxy outside the country; the CDN doesn't
+            # (measured for TikTok), and the proxy plan is metered.
+            reuse_opts.pop("proxy", None)
         try:
             info_in = copy.deepcopy(cached)
             # YouTube's WEB-client URLs need a GVS PO token bound at download
@@ -3159,6 +3235,22 @@ class DownloadManager:
             return (
                 "YouTube is refusing the bot right now (its anti-bot check).\n\n"
                 "Nothing is wrong with your link — please try again later."
+            )
+        if "drm protected" in low:
+            return ("This video is DRM-protected (copy-protected by the site), "
+                    "so the bot can't download it.")
+        if "[tiktok]" in raw_low and "blocked from accessing this post" in low:
+            return ("This TikTok is region-locked: it isn't available in the "
+                    "countries the bot can reach.\n\nOther TikTok links still work.")
+        # Reddit now answers anonymous post requests with a login demand from
+        # home connections too (yt-dlp #17856). "Account authentication is
+        # required" read as if the USER had to sign in somewhere.
+        if "[reddit]" in raw_low and "authentication is required" in low:
+            _operator_hint("Reddit requires a logged-in session: add a Reddit "
+                           "account's cookies to the cookie file.")
+            return (
+                "Reddit isn't letting bots download right now (it asks for a "
+                "signed-in account).\n\nNothing is wrong with your link."
             )
         # Instagram's own wording leaked to users verbatim, truncated mid
         # sentence and telling them to pass --cookies-from-browser — a yt-dlp

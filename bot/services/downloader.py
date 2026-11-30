@@ -260,6 +260,14 @@ from bot.utils.deadline import install_network_guards  # noqa: E402
 
 install_network_guards()
 
+from bot.utils.site_fixes import install_all as _install_site_fixes  # noqa: E402
+
+try:
+    logger.info("site fixes: %s", " ".join(
+        f"{k}={'on' if v else 'off'}" for k, v in _install_site_fixes().items()))
+except Exception:  # noqa: BLE001 - a fix must never block startup
+    logger.exception("installing the site fixes failed")
+
 
 def _local_services() -> frozenset:
     """Host-local endpoints a download thread may reach: the proxy, the PO-token provider."""
@@ -1311,6 +1319,34 @@ def _subtitle_langs(info: dict[str, Any]) -> list[str]:
     return ordered
 
 
+_VIMEO_VIDEO = re.compile(
+    r"/(?:channels/[^/]+/|groups/[^/]+/videos/)?(\d+)(?:/([0-9a-f]{6,}))?/?")
+
+
+def _extractor_url(url: str) -> str:
+    """
+    The URL to hand yt-dlp, when a site's own link no longer extracts.
+
+    Vimeo: the web client demands a login for anonymous requests ("The web
+    client only works when logged-in") even on public videos, from a home
+    connection too (yt-dlp 2026.11.23 and the 2026.11.24 pre-release). The
+    embedded player still serves them (measured 2026-11-30 from home and from
+    the VPS, 720p), so a plain video link goes to player.vimeo.com, keeping an
+    unlisted video's hash.
+    """
+    p = urlparse(url)
+    if (p.hostname or "").lower() not in ("vimeo.com", "www.vimeo.com"):
+        return url
+    m = _VIMEO_VIDEO.fullmatch(p.path)
+    if not m:
+        return url
+    vid, h = m.group(1), m.group(2)
+    if not h:
+        h = next((v for k, v in (q.partition("=")[::2] for q in p.query.split("&"))
+                  if k == "h" and re.fullmatch(r"[0-9a-f]{6,}", v)), None)
+    return f"https://player.vimeo.com/video/{vid}" + (f"?h={h}" if h else "")
+
+
 def _normalize_info_dict(url: str, info: dict[str, Any]) -> dict[str, Any]:
     """Playlist → first entry preview; otherwise return info as-is."""
     if info.get("_type") == "playlist":
@@ -1496,6 +1532,7 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
     Metadata-only extract for the DM button wizard.
     Cached briefly; cookies + lean strategies on YouTube; single fast pass elsewhere.
     """
+    url = _extractor_url(url)
     cached = _meta_cache_get(url)
     if cached is not None:
         if _platform_flags(urlparse(url).netloc.lower())["yt"]:
@@ -2581,6 +2618,7 @@ class DownloadManager:
         Fast path first; fallbacks only on bot-check / format / 403 errors.
         Sticky YouTube strategy winner for subsequent jobs.
         """
+        url = _extractor_url(url)
         host = urlparse(url).netloc.lower()
         flags = _platform_flags(host)
         is_yt = flags["yt"]

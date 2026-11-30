@@ -322,3 +322,29 @@ def test_has_video_formats():
     assert dl._has_video_formats(VIDEO) and not dl._has_video_formats(SLIDESHOW)
     assert dl._has_video_formats({"formats": [{"url": "x", "height": 720}]})
     assert not dl._has_video_formats({"formats": []}) and not dl._has_video_formats(None)
+
+
+# ------------------------------------------- tracebacks in the download handler
+@pytest.mark.parametrize("exc", [
+    lambda: dl.yt_dlp.utils.DownloadError(
+        "ERROR: [TikTok] 7: Unable to download: ProxyError(http://alice:pw1@p.example.net:80)"),
+    lambda: RuntimeError("proxy http://alice:pw1@p.example.net:80 broke"),
+])
+def test_download_failure_tracebacks_carry_no_credentials(monkeypatch, tmp_path, caplog, exc):
+    monkeypatch.setattr(dl, "TEMP_DIR", tmp_path)
+    mgr = dl.DownloadManager()
+
+    def boom(*a, **k):
+        raise exc()
+
+    monkeypatch.setattr(mgr, "_extract_with_format_fallback", boom)
+    with caplog.at_level(logging.DEBUG):
+        res = mgr._download_sync(url="https://vimeo.com/1", mode="video", quality="720",
+                                 subtitle_lang=None, audio_format="mp3", title_hint="t",
+                                 progress_cb=None, loop=None)
+    assert res.success is False
+    text = "\n".join(r.getMessage() + "\n" + (logging.Formatter().formatException(r.exc_info)
+                                               if r.exc_info else "") for r in caplog.records)
+    assert "Traceback" in text, "the traceback itself must still be logged"
+    assert "pw1" not in text and "alice" not in text
+    assert "pw1" not in (res.error or "")

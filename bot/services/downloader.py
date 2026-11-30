@@ -12,6 +12,7 @@ import shutil
 import socket
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -1536,6 +1537,16 @@ def _slim(info: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in info.items() if k not in _HEAVY_KEYS}
 
 
+def _log_failure(message: str, *args: Any) -> None:
+    """
+    logger.exception, with the traceback passed through redact.secrets: a
+    yt-dlp error can quote the proxy URL, and a region proxy's carries its
+    credentials. Call it from inside an except block.
+    """
+    tb = redact.secrets(traceback.format_exc())
+    logger.error(message + "\n%s", *args, tb)
+
+
 def _has_video_formats(info: dict[str, Any] | None) -> bool:
     """Whether an extraction lists a format with a video track (not audio/images only)."""
     for f in (info or {}).get("formats") or []:
@@ -2666,7 +2677,7 @@ class DownloadManager:
             if self._looks_like_image_only_error(msg) or "403" in msg.lower():
                 logger.warning("Download error for %s: %s", redact.url(url), redact.secrets(msg)[:160])
             else:
-                logger.exception("Download error for %s", redact.url(url))
+                _log_failure("Download error for %s", redact.url(url))
             self._cleanup_dir(work_dir)
             return DownloadResult(success=False, error=self._friendly_error(msg), mode=mode, quality=quality)
         except Exception as e:
@@ -2675,7 +2686,7 @@ class DownloadManager:
                 logger.info("Download cancelled: %s", redact.url(url))
                 self._cleanup_dir(work_dir)
                 return DownloadResult(success=False, error=CANCELLED, mode=mode, quality=quality)
-            logger.exception("Unexpected download failure for %s", redact.url(url))
+            _log_failure("Unexpected download failure for %s", redact.url(url))
             self._cleanup_dir(work_dir)
             raw = str(e).strip() or f"{type(e).__name__}: {e!r}"
             return DownloadResult(

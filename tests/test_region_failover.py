@@ -133,7 +133,8 @@ def test_the_walk_stops_at_its_time_budget(pool, monkeypatch):
 
 # ---------------------------------------------------------------- media route
 INFO = {"_type": "video", "id": "7", "title": "t",
-        "formats": [{"url": "https://v16.tiktokcdn.com/x.mp4", "format_id": "0", "ext": "mp4"}]}
+        "formats": [{"url": "https://v16.tiktokcdn.com/x.mp4", "format_id": "0", "ext": "mp4",
+                     "vcodec": "h264", "height": 1024}]}
 
 
 class _Reuse:
@@ -268,3 +269,56 @@ def test_a_cached_entry_whose_media_keeps_failing_gets_one_fresh_extraction(medi
     with pytest.raises(dl.yt_dlp.utils.DownloadError):
         _download()
     assert media == [URL] and _no_proxy_anywhere()
+
+
+# ---------------------------------------------------- TikTok photo slideshows
+# yt-dlp gives a slideshow as its soundtrack: audio-only formats (m4a/mp3, a
+# few hundred KB) and no video. If those can't be fetched directly, the normal
+# ladder may fetch them through the region proxy, as before; the images
+# themselves come from the bot's own image path, which never used the proxy.
+SLIDESHOW = {"_type": "video", "id": "8", "title": "s", "formats": [
+    {"url": "https://sf16.tiktokcdn.com/a.m4a", "format_id": "audio", "ext": "m4a",
+     "vcodec": "none", "acodec": "aac"}]}
+VIDEO = {"_type": "video", "id": "9", "title": "v", "formats": [
+    {"url": "https://v16.tiktokcdn.com/v.mp4", "format_id": "h264", "ext": "mp4",
+     "vcodec": "h264", "acodec": "aac", "height": 1024}]}
+
+
+class _Ladder(_Reuse):
+    ladder: list = []
+
+    def extract_info(self, url, download=False):
+        _Ladder.ladder.append(dict(self.opts))
+        return {"id": "8", "title": "s", "ext": "m4a"}
+
+
+@pytest.fixture
+def slideshow_or_video(pool, monkeypatch):
+    def use(info):
+        def fake_extract(url, job_id=""):
+            dl._meta_cache_put(url, dict(info))
+            return info
+        monkeypatch.setattr(dl, "_extract_info_sync", fake_extract)
+        _Reuse.seen, _Reuse.fail_reuse, _Ladder.ladder = [], 99, []
+        monkeypatch.setattr(dl.yt_dlp, "YoutubeDL", _Ladder)
+    return use
+
+
+def test_a_slideshow_whose_audio_cannot_be_reused_goes_through_the_ladder(slideshow_or_video):
+    slideshow_or_video(SLIDESHOW)
+    info, _, _ = _download()
+    assert info["title"] == "s"
+    assert _Ladder.ladder and _Ladder.ladder[0].get("proxy") in rp.proxies()
+
+
+def test_a_video_is_never_handed_to_the_proxied_ladder(slideshow_or_video):
+    slideshow_or_video(VIDEO)
+    with pytest.raises(dl.yt_dlp.utils.DownloadError):
+        _download()
+    assert _Ladder.ladder == []
+
+
+def test_has_video_formats():
+    assert dl._has_video_formats(VIDEO) and not dl._has_video_formats(SLIDESHOW)
+    assert dl._has_video_formats({"formats": [{"url": "x", "height": 720}]})
+    assert not dl._has_video_formats({"formats": []}) and not dl._has_video_formats(None)

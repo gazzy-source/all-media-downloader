@@ -1536,6 +1536,17 @@ def _slim(info: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in info.items() if k not in _HEAVY_KEYS}
 
 
+def _has_video_formats(info: dict[str, Any] | None) -> bool:
+    """Whether an extraction lists a format with a video track (not audio/images only)."""
+    for f in (info or {}).get("formats") or []:
+        vcodec = f.get("vcodec")
+        if vcodec == "none":
+            continue
+        if vcodec or f.get("height") or f.get("width"):
+            return True
+    return False
+
+
 def _meta_cache_drop(url: str) -> None:
     with _META_CACHE_LOCK:
         _META_CACHE.pop(url.strip(), None)
@@ -2725,10 +2736,14 @@ class DownloadManager:
             orig_indices = [0, 1]
 
         if opts.get("_region_proxy"):
-            return self._download_region_proxied(opts, url, title_hint, primary,
-                                                 job_id=job_id)
-        reused = self._download_from_analysis(opts, url, title_hint, primary,
-                                              job_id=job_id)
+            reused = self._download_region_proxied(opts, url, title_hint, primary,
+                                                   job_id=job_id)
+            # None only for a post without video (a TikTok photo slideshow's
+            # soundtrack, a few hundred KB): the ladder below may fetch it
+            # through the region proxy, as before. Video never gets here.
+        else:
+            reused = self._download_from_analysis(opts, url, title_hint, primary,
+                                                  job_id=job_id)
         if reused is not None:
             return reused
 
@@ -3014,15 +3029,17 @@ class DownloadManager:
     def _download_region_proxied(
         self, opts: dict[str, Any], url: str, title_hint: str, primary: str,
         job_id: str = "",
-    ) -> tuple[dict[str, Any], str, str]:
+    ) -> tuple[dict[str, Any], str, str] | None:
         """
         A geo-blocked host (REGION_PROXY_HOSTS): the page goes through a region
-        proxy, the media never does. The plan is metered (1 GB/month) and the
+        proxy, video never does. The plan is metered (1 GB/month) and the
         CDN serves this country, so the file comes from the extraction's own
         URLs, directly. A cached extraction is used only while it is fresh
         (META_CACHE_TTL: signed CDN URLs expire); when its media can't be
         fetched, one fresh extraction and one more try, then the job fails
-        rather than pulling the file through the proxy.
+        rather than pulling the file through the proxy. A post with no video
+        formats (a slideshow's soundtrack) returns None instead: the caller's
+        ladder may fetch that small file through the proxy.
         """
         if _meta_cache_get(url) is not None:
             reused = self._download_from_analysis(opts, url, title_hint, primary,
@@ -3036,6 +3053,10 @@ class DownloadManager:
                                               job_id=job_id)
         if reused is not None:
             return reused
+        if not _has_video_formats(_meta_cache_get(url, max_age=DOWNLOAD_REUSE_TTL)):
+            logger.info("region proxy: no video formats, small media via the ladder: %s",
+                        redact.url(url, 80))
+            return None
         name = platform_from_url(url)
         name = name if name and name != "Unknown" else "This site"
         raise yt_dlp.utils.DownloadError(

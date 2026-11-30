@@ -66,6 +66,11 @@ from bot.utils.helpers import (
 
 logger = logging.getLogger(__name__)
 
+# Region proxies tried per geo-blocked extraction (see bot/services/region_proxy.py).
+# Four: 7 of the 10 free proxies exit in the US, and a post blocked there may
+# open from the UK, Spain or Germany.
+REGION_PROXY_ATTEMPTS = 4
+
 ProgressCallback = Callable[[float, str], Any]
 
 
@@ -966,6 +971,15 @@ def _base_opts(
     if PROXY and _should_proxy(host):
         opts["proxy"] = PROXY
 
+    # Geo-blocked hosts (TikTok in India): pages through a proxy outside the
+    # country. _download_from_analysis fetches the media itself directly.
+    from bot.services import region_proxy
+
+    region = region_proxy.for_host(host)
+    if region:
+        opts["proxy"] = region
+        opts["_region_proxy"] = True
+
     ff = _resolved_ffmpeg_dir()
     if ff:
         opts["ffmpeg_location"] = ff
@@ -1319,34 +1333,6 @@ def _subtitle_langs(info: dict[str, Any]) -> list[str]:
     return ordered
 
 
-_VIMEO_VIDEO = re.compile(
-    r"/(?:channels/[^/]+/|groups/[^/]+/videos/)?(\d+)(?:/([0-9a-f]{6,}))?/?")
-
-
-def _extractor_url(url: str) -> str:
-    """
-    The URL to hand yt-dlp, when a site's own link no longer extracts.
-
-    Vimeo: the web client demands a login for anonymous requests ("The web
-    client only works when logged-in") even on public videos, from a home
-    connection too (yt-dlp 2026.11.23 and the 2026.11.24 pre-release). The
-    embedded player still serves them (measured 2026-11-30 from home and from
-    the VPS, 720p), so a plain video link goes to player.vimeo.com, keeping an
-    unlisted video's hash.
-    """
-    p = urlparse(url)
-    if (p.hostname or "").lower() not in ("vimeo.com", "www.vimeo.com"):
-        return url
-    m = _VIMEO_VIDEO.fullmatch(p.path)
-    if not m:
-        return url
-    vid, h = m.group(1), m.group(2)
-    if not h:
-        h = next((v for k, v in (q.partition("=")[::2] for q in p.query.split("&"))
-                  if k == "h" and re.fullmatch(r"[0-9a-f]{6,}", v)), None)
-    return f"https://player.vimeo.com/video/{vid}" + (f"?h={h}" if h else "")
-
-
 def _normalize_info_dict(url: str, info: dict[str, Any]) -> dict[str, Any]:
     """Playlist → first entry preview; otherwise return info as-is."""
     if info.get("_type") == "playlist":
@@ -1532,7 +1518,6 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
     Metadata-only extract for the DM button wizard.
     Cached briefly; cookies + lean strategies on YouTube; single fast pass elsewhere.
     """
-    url = _extractor_url(url)
     cached = _meta_cache_get(url)
     if cached is not None:
         if _platform_flags(urlparse(url).netloc.lower())["yt"]:
@@ -1622,6 +1607,46 @@ def _extract_info_sync(url: str, job_id: str = "") -> dict[str, Any]:
                         or "failed to perform" in err
                     )
                 )
+                if base.get("_region_proxy"):
+                    # Shared datacenter proxies get blocked one by one, and a
+                    # TikTok post can be blocked in one proxy's country but not
+                    # another's ("Your IP address is blocked from accessing
+                    # this post", measured): try other proxies. Only a failure
+                    # that is about the proxy benches it; a per-post block
+                    # says nothing about the proxy's health.
+                    from bot.services import region_proxy
+
+                    def _about_proxy(msg: str) -> bool:
+                        return "blocked from accessing this post" not in msg.lower()
+
+                    tried = {base.get("proxy")}
+                    # Proxy failures stop at REGION_PROXY_ATTEMPTS; a per-post
+                    # block fails fast (~2 s) and may open in another country,
+                    # so it walks the whole pool (7 of 10 free proxies are US).
+                    proxy_failures = 0
+                    if _about_proxy(err):
+                        region_proxy.mark_bad(base.get("proxy"))
+                        proxy_failures = 1
+                    for _ in range(len(region_proxy.proxies()) - 1):
+                        if proxy_failures >= REGION_PROXY_ATTEMPTS:
+                            break
+                        nxt = region_proxy.for_host(host, exclude=tried)
+                        if not nxt:
+                            break
+                        tried.add(nxt)
+                        opts = dict(base)
+                        opts["proxy"] = nxt
+                        try:
+                            info = _run(opts)
+                        except yt_dlp.utils.DownloadError as e2:
+                            if _about_proxy(str(e2)):
+                                region_proxy.mark_bad(nxt)
+                                proxy_failures += 1
+                            e = e2
+                            continue
+                        _meta_cache_put(url, info)
+                        return info
+                    raise e
                 if wall or transport:
                     opts = dict(base)
                     opts.pop("cookiefile", None)
@@ -2618,7 +2643,6 @@ class DownloadManager:
         Fast path first; fallbacks only on bot-check / format / 403 errors.
         Sticky YouTube strategy winner for subsequent jobs.
         """
-        url = _extractor_url(url)
         host = urlparse(url).netloc.lower()
         flags = _platform_flags(host)
         is_yt = flags["yt"]
@@ -2648,6 +2672,13 @@ class DownloadManager:
             strategies = [{}, {"drop_impersonate": True}]
             orig_indices = [0, 1]
 
+        if opts.get("_region_proxy") and _meta_cache_get(url, max_age=DOWNLOAD_REUSE_TTL) is None:
+            # Extract through the region proxy first, so the media can come
+            # straight from the CDN below instead of through the proxy.
+            try:
+                _extract_info_sync(url, job_id=job_id)
+            except Exception as e:  # noqa: BLE001 - the ladder below retries
+                logger.warning("region-proxy extraction failed: %s", str(e).splitlines()[-1][:120])
         reused = self._download_from_analysis(opts, url, title_hint, primary,
                                               job_id=job_id)
         if reused is not None:
@@ -2950,6 +2981,10 @@ class DownloadManager:
         started = time.monotonic()
         reuse_opts = dict(opts)
         reuse_opts["format"] = primary
+        if reuse_opts.pop("_region_proxy", None):
+            # The page needed a proxy outside the country; the CDN doesn't
+            # (measured for TikTok), and the proxy plan is metered.
+            reuse_opts.pop("proxy", None)
         try:
             info_in = copy.deepcopy(cached)
             # YouTube's WEB-client URLs need a GVS PO token bound at download
@@ -3198,6 +3233,12 @@ class DownloadManager:
                 "YouTube is refusing the bot right now (its anti-bot check).\n\n"
                 "Nothing is wrong with your link — please try again later."
             )
+        if "drm protected" in low:
+            return ("This video is DRM-protected (copy-protected by the site), "
+                    "so the bot can't download it.")
+        if "[tiktok]" in raw_low and "blocked from accessing this post" in low:
+            return ("This TikTok is region-locked: it isn't available in the "
+                    "countries the bot can reach.\n\nOther TikTok links still work.")
         # Reddit now answers anonymous post requests with a login demand from
         # home connections too (yt-dlp #17856). "Account authentication is
         # required" read as if the USER had to sign in somewhere.
